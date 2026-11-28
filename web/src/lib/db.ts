@@ -25,8 +25,6 @@ const READ_FNS = new Set([
 /** Call a whitelisted read function: SELECT fn($1, $2, ...) and return its jsonb result. */
 export async function readFn<T = unknown>(name: string, ...args: (string | number | null)[]): Promise<T> {
   if (!READ_FNS.has(name)) throw new Error(`Unknown metric function ${name}`);
-  const bad = args.findIndex((a) => a === undefined);
-  if (bad >= 0) throw new Error(`readFn(${name}): argument ${bad + 1} is undefined. Open /api/health to check the database setup.`);
   const ph = args.map((_, i) => `$${i + 1}`).join(",");
   const rows = await sql.unsafe(`SELECT ${name}(${ph}) AS v`, args as never[]);
   return rows[0].v as T;
@@ -48,21 +46,15 @@ export async function writeFn<T = unknown>(name: string, args: Record<string, un
   return rows[0].v as T;
 }
 
-export type EventInfo = { event_name: string; history_start: string; history_end: string; event_starts_at: Date };
-
-/** The event row anchors every page. Fail with a precise message instead of passing undefined downstream. */
-export async function eventInfo(): Promise<EventInfo> {
-  const r = await sql`SELECT event_name, to_char(history_start,'YYYY-MM-DD') AS history_start,
-    to_char(history_end,'YYYY-MM-DD') AS history_end, event_starts_at FROM event LIMIT 1`;
-  const ev = r[0] as EventInfo | undefined;
-  if (!ev) throw new Error("The event table is empty: run db/supabase_setup.sql in the Supabase SQL editor.");
-  if (!ev.history_start || !ev.history_end || !ev.event_starts_at)
-    throw new Error(`The event row is incomplete (got ${JSON.stringify(ev)}). Re-run db/supabase_setup.sql.`);
-  return ev;
+export async function defaultAsOf(): Promise<string> {
+  const r = await sql`SELECT to_char(default_as_of(), 'YYYY-MM-DD') AS d`;
+  return r[0].d as string;
 }
 
-export async function defaultAsOf(): Promise<string> {
-  return (await eventInfo()).history_end;
+export async function eventInfo() {
+  const r = await sql`SELECT event_name, to_char(history_start,'YYYY-MM-DD') AS history_start,
+    to_char(history_end,'YYYY-MM-DD') AS history_end, event_starts_at FROM event LIMIT 1`;
+  return r[0] as { event_name: string; history_start: string; history_end: string; event_starts_at: Date };
 }
 
 export async function team() {

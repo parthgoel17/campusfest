@@ -1,0 +1,64 @@
+import "server-only";
+import postgres from "postgres";
+
+// Supabase: use the transaction pooler URL (port 6543) on Vercel; prepare:false is required there.
+const globalForSql = globalThis as unknown as { sql?: ReturnType<typeof postgres> };
+
+export const sql =
+  globalForSql.sql ??
+  postgres(process.env.DATABASE_URL ?? "postgresql://postgres:postgres@localhost:5432/campusfest", {
+    prepare: false,
+    max: 5,
+    idle_timeout: 20,
+    // Report times in IST everywhere (jsonb output and Date parsing) and return int8 as numbers.
+    connection: { TimeZone: "Asia/Kolkata" },
+    types: { bigint: { to: 20, from: [20], parse: (x: string) => Number(x), serialize: (x: number) => String(x) } },
+  });
+
+if (process.env.NODE_ENV !== "production") globalForSql.sql = sql;
+
+const READ_FNS = new Set([
+  "kpis", "funnel", "campaign_performance", "follow_up_effect", "pipeline", "unworked_qualified",
+  "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage",
+]);
+
+/** Call a whitelisted read function: SELECT fn($1, $2, ...) and return its jsonb result. */
+export async function readFn<T = unknown>(name: string, ...args: (string | number | null)[]): Promise<T> {
+  if (!READ_FNS.has(name)) throw new Error(`Unknown metric function ${name}`);
+  const ph = args.map((_, i) => `$${i + 1}`).join(",");
+  const rows = await sql.unsafe(`SELECT ${name}(${ph}) AS v`, args as never[]);
+  return rows[0].v as T;
+}
+
+const WRITE_FNS = new Set([
+  "app_set_opportunity_stage", "app_create_opportunity", "app_set_qualification", "app_create_task",
+  "app_update_task", "app_set_campaign_plan", "app_create_invoice", "app_record_payment", "app_reset_to_source",
+]);
+
+/** Call a whitelisted write function with named arguments (Postgres `p_name => $n` syntax). */
+export async function writeFn<T = unknown>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  if (!WRITE_FNS.has(name)) throw new Error(`Unknown write function ${name}`);
+  const keys = Object.keys(args).filter((k) => args[k] !== undefined);
+  const params = keys.map((k, i) => `p_${k} => $${i + 1}`).join(", ");
+  // Objects are passed as-is: the driver JSON-encodes values bound to jsonb parameters.
+  const values = keys.map((k) => args[k]);
+  const rows = await sql.unsafe(`SELECT ${name}(${params}) AS v`, values as never[]);
+  return rows[0].v as T;
+}
+
+export async function defaultAsOf(): Promise<string> {
+  const r = await sql`SELECT to_char(default_as_of(), 'YYYY-MM-DD') AS d`;
+  return r[0].d as string;
+}
+
+export async function eventInfo() {
+  const r = await sql`SELECT event_name, to_char(history_start,'YYYY-MM-DD') AS history_start,
+    to_char(history_end,'YYYY-MM-DD') AS history_end, event_starts_at FROM event LIMIT 1`;
+  return r[0] as { event_name: string; history_start: string; history_end: string; event_starts_at: Date };
+}
+
+export async function team() {
+  return (await sql`SELECT owner_id, owner_name, role FROM team ORDER BY owner_name`) as unknown as {
+    owner_id: string; owner_name: string; role: string | null;
+  }[];
+}

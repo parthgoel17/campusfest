@@ -18,7 +18,10 @@ export function CashRiver({ k, cash }: { k: Kpis; cash: CashSummary }) {
   const money = [
     { label: "Confirmed cash", v: k.confirmed_cash_value_inr, sub: `${k.confirmed_cash_partnerships} cash deals` },
     { label: "Invoiced", v: cash.invoiced_inr, sub: cash.invoiced_inr ? `${rupees(cash.uninvoiced_confirmed_inr, { compact: true })} not yet invoiced` : "No invoices recorded" },
-    { label: "Collected", v: cash.any_payment_records ? cash.collected_inr : null, sub: cash.any_payment_records ? `${rupees(cash.outstanding_inr, { compact: true })} outstanding` : "Not in the source data" },
+    { label: "Collected before festival", v: cash.any_payment_records ? cash.collected_before_festival_inr : null,
+      sub: cash.any_payment_records
+        ? `${rupees(cash.collected_before_festival_recorded_inr, { compact: true })} recorded, ${rupees(cash.collected_before_festival_simulated_inr, { compact: true })} simulated`
+        : "Not in the source data" },
   ];
   const moneyMax = Math.max(1, k.confirmed_cash_value_inr);
 

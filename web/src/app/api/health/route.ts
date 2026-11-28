@@ -1,0 +1,43 @@
+import { NextResponse } from "next/server";
+import { sql } from "@/lib/db";
+
+export const dynamic = "force-dynamic";
+
+/** Deployment self-check: database reachability, seed completeness and configuration (never prints secrets). */
+export async function GET() {
+  const url = process.env.DATABASE_URL ?? "";
+  const out: Record<string, unknown> = {
+    env: {
+      DATABASE_URL_set: Boolean(url),
+      DATABASE_URL_host: url ? url.replace(/^.*@/, "").replace(/\/.*$/, "") : null,
+      DATABASE_URL_port: url.match(/:(\d+)\//)?.[1] ?? null,
+      GEMINI_API_KEY_set: Boolean(process.env.GEMINI_API_KEY),
+      APP_PASSCODE_set: Boolean(process.env.APP_PASSCODE),
+    },
+  };
+  const step = async (name: string, f: () => Promise<unknown>) => {
+    try { out[name] = await f(); } catch (e) { out[name] = { error: e instanceof Error ? e.message : String(e) }; }
+  };
+  await step("connection", async () => (await sql`SELECT current_user, current_setting('TimeZone') AS tz, version()`)[0]);
+  await step("event", async () => (await sql`SELECT event_name, history_start::text, history_end::text, event_starts_at::text FROM event`));
+  await step("row_counts", async () => (await sql`SELECT
+      (SELECT count(*) FROM brands) AS brands, (SELECT count(*) FROM interactions) AS interactions,
+      (SELECT count(*) FROM qualification_history) AS qualification_history, (SELECT count(*) FROM opportunities) AS opportunities,
+      (SELECT count(*) FROM opportunity_history) AS opportunity_history, (SELECT count(*) FROM stage_config) AS stage_config,
+      (SELECT count(*) FROM app_config) AS app_config, (SELECT count(*) FROM campaign_plan) AS campaign_plan`)[0]);
+  await step("expected_counts", async () => ({ brands: 180, interactions: 950, qualification_history: 433, opportunities: 58, opportunity_history: 228, stage_config: 7, app_config: 4, campaign_plan: 6 }));
+  await step("reference_a", async () => {
+    const k = (await sql`SELECT kpis('2025-04-20'::date) AS k`)[0].k as Record<string, unknown>;
+    return { qualified_brands: k.qualified_brands, confirmed_partnerships: k.confirmed_partnerships, confirmed_cash_value_inr: k.confirmed_cash_value_inr, expected: "60 / 24 / 2000000" };
+  });
+  // Parameterised queries are what every page uses; poolers in transaction mode can break them.
+  const withTimeout = <T,>(p: Promise<T>, ms = 8000) =>
+    Promise.race([p, new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`timed out after ${ms / 1000}s`)), ms))]);
+  await step("parameterised_tagged", async () => (await withTimeout(sql`SELECT ${"2025-04-20"}::date::text AS d`))[0]);
+  await step("parameterised_function", async () => {
+    const r = await withTimeout(sql.unsafe("SELECT kpis($1) AS v", ["2025-04-20"] as never[]));
+    return { confirmed_partnerships: (r[0].v as Record<string, unknown>).confirmed_partnerships };
+  });
+  const ok = !Object.values(out).some((v) => v && typeof v === "object" && "error" in (v as object));
+  return NextResponse.json({ ok, ...out }, { status: ok ? 200 : 500 });
+}

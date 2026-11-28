@@ -80,3 +80,42 @@ export async function recordPayment(_: unknown, fd: FormData) {
 export async function resetToSource() {
   return run("app_reset_to_source", {});
 }
+
+export async function voidInvoice(invoiceId: number, reason: string) {
+  return run("app_void_invoice", { invoice_id: invoiceId, reason, actor: "user" });
+}
+
+export async function createCampaign(_: unknown, fd: FormData) {
+  return run("app_create_campaign", {
+    name: s(fd.get("name")), channel: s(fd.get("channel")), owner_id: s(fd.get("owner_id")),
+    start: s(fd.get("start")), end: s(fd.get("end")), objective: s(fd.get("objective")),
+    audience: s(fd.get("audience")), budget_inr: n(fd.get("budget_inr")) ?? 0, status: s(fd.get("status")) ?? "experiment", actor: "user",
+  });
+}
+
+export async function upsertBudgetLine(_: unknown, fd: FormData) {
+  return run("app_upsert_budget_line", {
+    line_id: n(fd.get("line_id")), category: s(fd.get("category")), strategy_id: fd.get("strategy_id") === null ? undefined : String(fd.get("strategy_id")),
+    planned_inr: n(fd.get("planned_inr")), committed_inr: n(fd.get("committed_inr")), spent_inr: n(fd.get("spent_inr")),
+    note: s(fd.get("note")), actor: "user",
+  });
+}
+
+export async function setTeamMember(_: unknown, fd: FormData) {
+  return run("app_set_team_member", {
+    owner_id: s(fd.get("owner_id")), owner_name: s(fd.get("owner_name")), role: s(fd.get("role")),
+    hours_per_week: n(fd.get("hours_per_week")), actor: "user",
+  });
+}
+
+/** Save one person's hours for every strategy in one go; returns the last warning, if any. */
+export async function setAllocations(_: unknown, fd: FormData): Promise<ActionResult> {
+  const owner = s(fd.get("owner_id"));
+  let last: ActionResult = { ok: true, data: null };
+  for (const [k, v] of fd.entries()) {
+    if (!k.startsWith("h_")) continue;
+    last = await run("app_set_allocation", { owner_id: owner, strategy_id: k.slice(2), hours_per_week: Number(v || 0), actor: "user" });
+    if (!last.ok) return last;
+  }
+  return last;
+}

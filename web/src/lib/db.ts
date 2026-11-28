@@ -1,15 +1,17 @@
 import "server-only";
 import postgres from "postgres";
 
-// Supabase: use the transaction pooler URL (port 6543) on Vercel; prepare:false is required there.
+// Supabase: use the SESSION pooler URL (port 5432). The transaction pooler (6543) breaks parameterised
+// queries with this driver (pages hang or receive undefined values).
 const globalForSql = globalThis as unknown as { sql?: ReturnType<typeof postgres> };
 
 export const sql =
   globalForSql.sql ??
   postgres(process.env.DATABASE_URL ?? "postgresql://postgres:postgres@localhost:5432/campusfest", {
     prepare: false,
-    max: 5,
+    max: 3,
     idle_timeout: 20,
+    connect_timeout: 10,
     // Report times in IST everywhere (jsonb output and Date parsing) and return int8 as numbers.
     connection: { TimeZone: "Asia/Kolkata" },
     types: { bigint: { to: 20, from: [20], parse: (x: string) => Number(x), serialize: (x: number) => String(x) } },
@@ -19,12 +21,14 @@ if (process.env.NODE_ENV !== "production") globalForSql.sql = sql;
 
 const READ_FNS = new Set([
   "kpis", "funnel", "campaign_performance", "follow_up_effect", "pipeline", "unworked_qualified",
-  "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage",
+  "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage", "resource_summary",
 ]);
 
 /** Call a whitelisted read function: SELECT fn($1, $2, ...) and return its jsonb result. */
 export async function readFn<T = unknown>(name: string, ...args: (string | number | null)[]): Promise<T> {
   if (!READ_FNS.has(name)) throw new Error(`Unknown metric function ${name}`);
+  const bad = args.findIndex((a) => a === undefined);
+  if (bad >= 0) throw new Error(`readFn(${name}): argument ${bad + 1} is undefined. Open /api/health to check the database setup.`);
   const ph = args.map((_, i) => `$${i + 1}`).join(",");
   const rows = await sql.unsafe(`SELECT ${name}(${ph}) AS v`, args as never[]);
   return rows[0].v as T;
@@ -33,6 +37,7 @@ export async function readFn<T = unknown>(name: string, ...args: (string | numbe
 const WRITE_FNS = new Set([
   "app_set_opportunity_stage", "app_create_opportunity", "app_set_qualification", "app_create_task",
   "app_update_task", "app_set_campaign_plan", "app_create_invoice", "app_record_payment", "app_reset_to_source",
+  "app_void_invoice", "app_create_campaign", "app_upsert_budget_line", "app_set_team_member", "app_set_allocation",
 ]);
 
 /** Call a whitelisted write function with named arguments (Postgres `p_name => $n` syntax). */
@@ -46,15 +51,21 @@ export async function writeFn<T = unknown>(name: string, args: Record<string, un
   return rows[0].v as T;
 }
 
-export async function defaultAsOf(): Promise<string> {
-  const r = await sql`SELECT to_char(default_as_of(), 'YYYY-MM-DD') AS d`;
-  return r[0].d as string;
-}
+export type EventInfo = { event_name: string; history_start: string; history_end: string; event_starts_at: Date };
 
-export async function eventInfo() {
+/** The event row anchors every page. Fail with a precise message instead of passing undefined downstream. */
+export async function eventInfo(): Promise<EventInfo> {
   const r = await sql`SELECT event_name, to_char(history_start,'YYYY-MM-DD') AS history_start,
     to_char(history_end,'YYYY-MM-DD') AS history_end, event_starts_at FROM event LIMIT 1`;
-  return r[0] as { event_name: string; history_start: string; history_end: string; event_starts_at: Date };
+  const ev = r[0] as EventInfo | undefined;
+  if (!ev) throw new Error("The event table is empty: run db/supabase_setup.sql in the Supabase SQL editor.");
+  if (!ev.history_start || !ev.history_end || !ev.event_starts_at)
+    throw new Error(`The event row is incomplete (got ${JSON.stringify(ev)}). Re-run db/supabase_setup.sql.`);
+  return ev;
+}
+
+export async function defaultAsOf(): Promise<string> {
+  return (await eventInfo()).history_end;
 }
 
 export async function team() {

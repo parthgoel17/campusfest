@@ -9,7 +9,10 @@ export type Kpis = {
   qualified_brands_goal: number | null; confirmed_partnerships_goal: number | null;
   qualified_brands_vs_goal: number | null; confirmed_partnerships_vs_goal: number | null;
   win_rate_closed: number | null; days_to_festival: number;
-  cash_collected_inr: number | null; cash_collected_recorded_inr: number; cash_collected_simulated_inr: number;
+  /** Cash received BEFORE THE FESTIVAL (the objective); null when no receipts are visible at the snapshot. */
+  cash_collected_inr: number | null;
+  cash_collected_before_festival_recorded_inr: number; cash_collected_before_festival_simulated_inr: number;
+  cash_collected_after_festival_inr: number; cash_collected_total_inr: number | null;
   cash_collected_note: string;
 };
 
@@ -49,10 +52,24 @@ export type Task = {
 };
 
 export type CashSummary = {
-  as_of: string; confirmed_cash_deals: number; confirmed_cash_value_inr: number; invoiced_inr: number;
-  collected_inr: number; outstanding_inr: number; overdue_inr: number; uninvoiced_confirmed_inr: number;
+  as_of: string; festival_starts_at: string; confirmed_cash_deals: number; confirmed_cash_value_inr: number; invoiced_inr: number;
+  collected_before_festival_inr: number; collected_before_festival_recorded_inr: number; collected_before_festival_simulated_inr: number;
+  collected_after_festival_inr: number; collected_total_inr: number;
+  outstanding_inr: number; overdue_inr: number; uninvoiced_confirmed_inr: number;
   deals_without_invoice: number; any_payment_records: boolean; note: string;
-  deals: { opportunity_id: string; opportunity_name: string; confirmed_value_inr: number; invoiced_inr: number; collected_inr: number; confirmed_at: string }[];
+  receipts_on_unconfirmed_deals: { opportunity_id: string; opportunity_name: string; stage: string; received_inr: number }[];
+  deals: { opportunity_id: string; opportunity_name: string; confirmed_value_inr: number; invoiced_inr: number;
+           collected_before_festival_inr: number; collected_total_inr: number; confirmed_at: string }[];
+};
+
+export type Resources = {
+  approved_budget_inr: number; planned_inr: number; committed_inr: number; spent_inr: number;
+  unallocated_inr: number; available_inr: number; hours_available_per_week: number; hours_allocated_per_week: number; note: string;
+  lines: { line_id: number; category: string; strategy_id: string | null; strategy_name: string | null; planned_inr: number;
+           committed_inr: number; spent_inr: number; note: string | null; source: string }[];
+  by_strategy: { strategy_id: string; name: string; planned_inr: number; committed_inr: number; spent_inr: number; hours_per_week: number }[];
+  team: { owner_id: string; owner_name: string; role: string | null; hours_per_week: number; allocated: number; over_allocated: boolean }[];
+  allocations: { owner_id: string; owner_name: string; strategy_id: string; hours_per_week: number }[];
 };
 
 export type TimePoint = {

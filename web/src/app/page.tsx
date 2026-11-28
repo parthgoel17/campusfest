@@ -69,8 +69,9 @@ export default async function Overview({ searchParams }: { searchParams: SearchP
           sub={`${k.confirmed_cash_partnerships} cash deals, plus ${rupees(k.confirmed_in_kind_value_inr, { compact: true })} in-kind`} tone="money" />
         <Stat label="Open pipeline" value={rupees(k.open_pipeline_value_inr, { compact: true })}
           sub={`${k.open_opportunities} deals, ${stalled.length} stalled`} />
-        <Stat label="Cash collected" value={k.cash_collected_inr == null ? "Unknown" : rupees(k.cash_collected_inr, { compact: true })}
-          sub={k.cash_collected_inr == null ? "No receipts in the source data" : "Recorded payments only"} />
+        <Stat label="Cash before the festival" value={k.cash_collected_inr == null ? "Unknown" : rupees(k.cash_collected_inr, { compact: true })}
+          sub={k.cash_collected_inr == null ? "No receipts in the source data"
+            : `${rupees(k.cash_collected_before_festival_recorded_inr, { compact: true })} recorded, ${rupees(k.cash_collected_before_festival_simulated_inr, { compact: true })} simulated${k.cash_collected_after_festival_inr ? `; ${rupees(k.cash_collected_after_festival_inr, { compact: true })} arrived after` : ""}`} />
       </div>
 
       <div className="mb-5"><CashRiver k={k} cash={cash} /></div>

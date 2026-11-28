@@ -2164,10 +2164,5 @@ INSERT INTO app_config VALUES ('qualified_to_opp_max_days',4,'Every won warm bra
 INSERT INTO app_config VALUES ('invoice_within_days',1,'Policy: invoice confirmed cash deals within 1 business day');
 INSERT INTO app_config VALUES ('acquisition_budget_inr',100000,'Planned acquisition budget (assumption, not source data)');
 INSERT INTO campaign_plan(sponsor_campaign_id) SELECT sponsor_campaign_id FROM sponsor_campaigns;
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Referral commission reserve','S3 Warm referral expansion',25000,'5% of attributable cash collected, external partners only; pilot');
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Alumni and partner networking','S3 Warm referral expansion',20000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Sponsor meetings and travel','S1 Qualified-to-proposal conversion',20000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Inbound portal and sales collateral','S4 Inbound engine',15000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Prospect research and outreach tools','Cold outreach pilot (capped)',10000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Experimentation and contingency',NULL,10000,NULL);
+SELECT seed_plan_defaults();  -- strategies, budget lines, team-hours (planning assumptions)
 COMMIT;

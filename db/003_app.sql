@@ -139,16 +139,22 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------- cash layer
+-- Rules: invoice only a deal confirmed on the issue date; total invoiced <= confirmed value; no payment
+-- before the invoice was issued, on a void invoice, or beyond the open balance. Row locks serialise
+-- concurrent submissions so two payments cannot both pass the balance check.
 CREATE OR REPLACE FUNCTION app_create_invoice(
   p_opportunity_id text, p_amount bigint, p_issued date, p_due date, p_terms text DEFAULT NULL,
   p_source text DEFAULT 'app', p_actor text DEFAULT 'user'
 ) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE o record; already bigint; i invoices;
 BEGIN
+  PERFORM 1 FROM opportunities WHERE opportunity_id = p_opportunity_id FOR UPDATE;
   SELECT * INTO o FROM opps_asof(p_issued) WHERE opportunity_id = p_opportunity_id;
   IF NOT FOUND OR o.stage <> 'partner_confirmed' THEN
     RAISE EXCEPTION 'Opportunity % is not a confirmed partnership as of %', p_opportunity_id, p_issued; END IF;
   IF o.support_type <> 'cash' THEN RAISE EXCEPTION 'In-kind partnerships are not invoiced for cash'; END IF;
+  IF p_amount IS NULL OR p_amount <= 0 THEN RAISE EXCEPTION 'Invoice amount must be positive'; END IF;
+  IF p_due < p_issued THEN RAISE EXCEPTION 'Due date (%) is before the issue date (%)', p_due, p_issued; END IF;
   SELECT coalesce(sum(amount_inr),0) INTO already FROM invoices WHERE opportunity_id = p_opportunity_id AND status <> 'void';
   IF already + p_amount > o.confirmed_value_inr THEN
     RAISE EXCEPTION 'Invoices (%) would exceed confirmed value (%)', already + p_amount, o.confirmed_value_inr; END IF;
@@ -161,17 +167,159 @@ END $$;
 CREATE OR REPLACE FUNCTION app_record_payment(
   p_invoice_id bigint, p_amount bigint, p_received date, p_source text DEFAULT 'app', p_actor text DEFAULT 'user'
 ) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE i invoices; paid bigint; pm payments;
+DECLARE i invoices; paid bigint; pm payments; ts timestamptz; fest timestamptz; stage_now text; notes text[] := ARRAY[]::text[];
 BEGIN
-  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id;
+  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Invoice % not found', p_invoice_id; END IF;
+  IF i.status = 'void' THEN RAISE EXCEPTION 'Invoice % is void; payments cannot be recorded against it', p_invoice_id; END IF;
+  IF p_amount IS NULL OR p_amount <= 0 THEN RAISE EXCEPTION 'Payment amount must be positive'; END IF;
+  ts := app_ts(p_received);
+  IF p_received < (i.issued_at AT TIME ZONE 'Asia/Kolkata')::date THEN
+    RAISE EXCEPTION 'Payment date % is before invoice % was issued (%). Record the payment on or after the issue date.',
+      p_received, p_invoice_id, (i.issued_at AT TIME ZONE 'Asia/Kolkata')::date; END IF;
+  ts := greatest(ts, i.issued_at);  -- same-day payment: never timestamp it before the invoice
   SELECT coalesce(sum(amount_inr),0) INTO paid FROM payments WHERE invoice_id = p_invoice_id;
   IF paid + p_amount > i.amount_inr THEN RAISE EXCEPTION 'Payment exceeds outstanding amount (%)', i.amount_inr - paid; END IF;
-  INSERT INTO payments(invoice_id, amount_inr, received_at, source) VALUES (p_invoice_id, p_amount, app_ts(p_received), p_source)
-  RETURNING * INTO pm;
+  INSERT INTO payments(invoice_id, amount_inr, received_at, source) VALUES (p_invoice_id, p_amount, ts, p_source) RETURNING * INTO pm;
   IF paid + p_amount = i.amount_inr THEN UPDATE invoices SET status = 'paid' WHERE invoice_id = p_invoice_id; END IF;
+  SELECT event_starts_at INTO fest FROM event LIMIT 1;
+  IF ts >= fest THEN notes := notes || 'Received after the festival opened: counts toward total cash, not the pre-festival objective.'::text; END IF;
+  SELECT stage INTO stage_now FROM opps_asof(p_received) WHERE opportunity_id = i.opportunity_id;
+  IF stage_now IS DISTINCT FROM 'partner_confirmed' THEN
+    notes := notes || format('The partnership is %s on this date: the receipt is kept and flagged as refund or dispute risk.', coalesce(stage_now,'unknown')); END IF;
   PERFORM app_log(p_actor, 'record_payment', 'invoice', p_invoice_id::text, to_jsonb(pm));
-  RETURN to_jsonb(pm);
+  RETURN to_jsonb(pm) || jsonb_build_object('warning', CASE WHEN cardinality(notes) > 0 THEN array_to_string(notes, ' ') END);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_void_invoice(p_invoice_id bigint, p_reason text DEFAULT NULL, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE i invoices;
+BEGIN
+  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Invoice % not found', p_invoice_id; END IF;
+  IF EXISTS (SELECT 1 FROM payments WHERE invoice_id = p_invoice_id) THEN
+    RAISE EXCEPTION 'Invoice % has payments recorded; it cannot be voided (receipts are kept for refunds or disputes)', p_invoice_id; END IF;
+  UPDATE invoices SET status = 'void', terms = trim(coalesce(terms,'') || ' [void: ' || coalesce(p_reason,'no reason given') || ']')
+  WHERE invoice_id = p_invoice_id RETURNING * INTO i;
+  PERFORM app_log(p_actor, 'void_invoice', 'invoice', p_invoice_id::text, jsonb_build_object('reason', p_reason));
+  RETURN to_jsonb(i);
+END $$;
+
+-- ---------------------------------------------------------------- campaigns, budget, team
+CREATE OR REPLACE FUNCTION app_create_campaign(
+  p_name text, p_channel text, p_owner_id text, p_start date, p_end date,
+  p_objective text DEFAULT NULL, p_audience text DEFAULT NULL, p_budget_inr bigint DEFAULT 0,
+  p_status text DEFAULT 'experiment', p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE cid text := app_new_id('SC');
+BEGIN
+  IF coalesce(trim(p_name),'') = '' THEN RAISE EXCEPTION 'Campaign name is required'; END IF;
+  IF p_channel NOT IN ('email','linkedin','introduction','web_inbound') THEN
+    RAISE EXCEPTION 'Channel must be email, linkedin, introduction or web_inbound'; END IF;
+  IF p_end < p_start THEN RAISE EXCEPTION 'End date is before start date'; END IF;
+  INSERT INTO sponsor_campaigns(sponsor_campaign_id, campaign_name, channel, objective, audience, owner_id,
+                                planned_start_at, planned_end_at, created_at, source)
+  VALUES (cid, p_name, p_channel, p_objective, p_audience, p_owner_id,
+          (p_start::timestamp AT TIME ZONE 'Asia/Kolkata'), cf_eod(p_end), app_ts(p_start), 'app');
+  INSERT INTO campaign_plan(sponsor_campaign_id, status, budget_inr, updated_by) VALUES (cid, p_status, coalesce(p_budget_inr,0), p_actor);
+  PERFORM app_log(p_actor, 'create_campaign', 'campaign', cid, jsonb_build_object('name', p_name, 'channel', p_channel, 'budget', p_budget_inr));
+  RETURN jsonb_build_object('sponsor_campaign_id', cid, 'campaign_name', p_name);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_upsert_budget_line(
+  p_line_id bigint DEFAULT NULL, p_category text DEFAULT NULL, p_strategy_id text DEFAULT NULL,
+  p_planned_inr bigint DEFAULT NULL, p_committed_inr bigint DEFAULT NULL, p_spent_inr bigint DEFAULT NULL,
+  p_note text DEFAULT NULL, p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE b budget_lines; approved numeric; planned numeric; used numeric; w text[] := ARRAY[]::text[];
+BEGIN
+  IF p_line_id IS NULL THEN
+    IF coalesce(trim(p_category),'') = '' THEN RAISE EXCEPTION 'Category is required'; END IF;
+    INSERT INTO budget_lines(category, strategy_id, planned_inr, committed_inr, spent_inr, note, source)
+    VALUES (p_category, nullif(p_strategy_id,''), coalesce(p_planned_inr,0), coalesce(p_committed_inr,0), coalesce(p_spent_inr,0), p_note, 'app')
+    RETURNING * INTO b;
+  ELSE
+    UPDATE budget_lines SET category = coalesce(p_category, category),
+      strategy_id = CASE WHEN p_strategy_id IS NULL THEN strategy_id ELSE nullif(p_strategy_id,'') END,
+      planned_inr = coalesce(p_planned_inr, planned_inr), committed_inr = coalesce(p_committed_inr, committed_inr),
+      spent_inr = coalesce(p_spent_inr, spent_inr), note = coalesce(p_note, note)
+    WHERE line_id = p_line_id RETURNING * INTO b;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Budget line % not found', p_line_id; END IF;
+  END IF;
+  SELECT value INTO approved FROM app_config WHERE key = 'acquisition_budget_inr';
+  SELECT sum(planned_inr), sum(committed_inr + spent_inr) INTO planned, used FROM budget_lines;
+  IF planned > approved THEN w := w || format('Planned allocations (₹%s) exceed the approved budget (₹%s).', planned, approved); END IF;
+  IF used > approved THEN w := w || format('Committed plus spent (₹%s) exceeds the approved budget (₹%s).', used, approved); END IF;
+  IF b.committed_inr + b.spent_inr > b.planned_inr THEN w := w || format('This line has used more than its plan (₹%s of ₹%s).', b.committed_inr + b.spent_inr, b.planned_inr); END IF;
+  PERFORM app_log(p_actor, 'upsert_budget_line', 'budget_line', b.line_id::text, to_jsonb(b));
+  RETURN to_jsonb(b) || jsonb_build_object('warning', CASE WHEN cardinality(w) > 0 THEN array_to_string(w, ' ') END);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_set_team_member(
+  p_owner_id text DEFAULT NULL, p_owner_name text DEFAULT NULL, p_role text DEFAULT NULL,
+  p_hours_per_week numeric DEFAULT NULL, p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE t team;
+BEGIN
+  IF p_owner_id IS NULL THEN
+    IF coalesce(trim(p_owner_name),'') = '' THEN RAISE EXCEPTION 'Name is required'; END IF;
+    INSERT INTO team(owner_id, owner_name, role, hours_per_week, source)
+    VALUES (app_new_id('T'), p_owner_name, p_role, coalesce(p_hours_per_week,0), 'app') RETURNING * INTO t;
+  ELSE
+    UPDATE team SET owner_name = coalesce(p_owner_name, owner_name), role = coalesce(p_role, role),
+      hours_per_week = coalesce(p_hours_per_week, hours_per_week)
+    WHERE owner_id = p_owner_id RETURNING * INTO t;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Team member % not found', p_owner_id; END IF;
+  END IF;
+  PERFORM app_log(p_actor, 'set_team_member', 'team', t.owner_id, to_jsonb(t));
+  RETURN to_jsonb(t);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_set_allocation(p_owner_id text, p_strategy_id text, p_hours_per_week numeric, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE avail numeric; alloc numeric;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM team WHERE owner_id = p_owner_id) THEN RAISE EXCEPTION 'Team member % not found', p_owner_id; END IF;
+  IF NOT EXISTS (SELECT 1 FROM strategies WHERE strategy_id = p_strategy_id) THEN RAISE EXCEPTION 'Strategy % not found', p_strategy_id; END IF;
+  IF coalesce(p_hours_per_week,0) <= 0 THEN
+    DELETE FROM team_allocations WHERE owner_id = p_owner_id AND strategy_id = p_strategy_id;
+  ELSE
+    INSERT INTO team_allocations VALUES (p_owner_id, p_strategy_id, p_hours_per_week)
+    ON CONFLICT (owner_id, strategy_id) DO UPDATE SET hours_per_week = EXCLUDED.hours_per_week;
+  END IF;
+  SELECT hours_per_week INTO avail FROM team WHERE owner_id = p_owner_id;
+  SELECT coalesce(sum(hours_per_week),0) INTO alloc FROM team_allocations WHERE owner_id = p_owner_id;
+  PERFORM app_log(p_actor, 'set_allocation', 'team', p_owner_id, jsonb_build_object('strategy', p_strategy_id, 'hours', p_hours_per_week));
+  RETURN jsonb_build_object('owner_id', p_owner_id, 'allocated', alloc, 'available', avail,
+    'warning', CASE WHEN alloc > avail THEN format('Allocated %s h/week exceeds the %s h/week this person has available.', alloc, avail) END);
+END $$;
+
+-- Planning defaults (assumptions, not source data). Called by the seed and by reset.
+CREATE OR REPLACE FUNCTION seed_plan_defaults() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM team_allocations; DELETE FROM budget_lines; DELETE FROM strategies;
+  INSERT INTO strategies VALUES
+    ('S1', 'Qualified-to-proposal conversion', 'Open a deal within 4 days of qualification; recover qualified brands left without one', 1),
+    ('S2', 'Cash-first contracting and collection', 'Invoice on confirmation, chase payment, test advance terms', 2),
+    ('S3', 'Warm referral expansion', 'Alumni, creator and existing-partner introductions; capped commission pilot', 3),
+    ('S4', 'Inbound sponsorship engine', 'Sponsorship portal, transparent packages, rapid response', 4),
+    ('S5', 'Value-based packaging and negotiation', 'Packages matched to sponsor goals; premium tier test; no mid-negotiation price raises', 5),
+    ('X1', 'Cold outreach pilot (capped)', 'Max 10% of effort, 20 targeted brands, stop rules', 6);
+  INSERT INTO budget_lines(category, strategy_id, planned_inr, note) VALUES
+    ('Referral commission reserve', 'S3', 25000, '5% of attributable cash received before the festival; external partners only; pilot'),
+    ('Alumni and partner networking', 'S3', 20000, NULL),
+    ('Sponsor meetings and travel', 'S1', 20000, NULL),
+    ('Inbound portal and sales collateral', 'S4', 15000, NULL),
+    ('Prospect research and outreach tools', 'X1', 10000, NULL),
+    ('Experimentation and contingency', NULL, 10000, NULL);
+  UPDATE team SET hours_per_week = 10 WHERE source = 'historical';
+  INSERT INTO team_allocations(owner_id, strategy_id, hours_per_week)
+  SELECT v.owner_id, v.strategy_id, v.h FROM (VALUES
+    ('T01','S3',5),('T01','S1',3),('T01','S2',2),
+    ('T02','S4',5),('T02','X1',3),('T02','S1',2),
+    ('T03','S1',5),('T03','S5',3),('T03','S2',2),
+    ('T05','S3',5),('T05','S1',3),('T05','S2',2)) v(owner_id, strategy_id, h)
+  WHERE v.owner_id IN (SELECT owner_id FROM team);
 END $$;
 
 -- ---------------------------------------------------------------- reset (for graders / demos)
@@ -182,12 +330,19 @@ BEGIN
     'opportunity_versions', (SELECT count(*) FROM opportunity_history WHERE source <> 'historical'),
     'opportunities', (SELECT count(*) FROM opportunities WHERE source <> 'historical'),
     'qualification_versions', (SELECT count(*) FROM qualification_history WHERE source <> 'historical'),
-    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices));
+    'campaigns', (SELECT count(*) FROM sponsor_campaigns WHERE source <> 'historical'),
+    'team_members', (SELECT count(*) FROM team WHERE source <> 'historical'),
+    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices), 'payments', (SELECT count(*) FROM payments));
   DELETE FROM payments; DELETE FROM invoices; DELETE FROM tasks;
   DELETE FROM opportunity_history WHERE source <> 'historical';
   DELETE FROM opportunities WHERE source <> 'historical';
   DELETE FROM qualification_history WHERE source <> 'historical';
-  UPDATE campaign_plan SET status='active', decision=NULL, decision_rationale=NULL, updated_at=now(), updated_by='reset';
+  DELETE FROM campaign_plan WHERE sponsor_campaign_id IN (SELECT sponsor_campaign_id FROM sponsor_campaigns WHERE source <> 'historical');
+  DELETE FROM sponsor_campaigns WHERE source <> 'historical';
+  UPDATE campaign_plan SET status='active', decision=NULL, decision_rationale=NULL, budget_inr=0, updated_at=now(), updated_by='reset';
+  DELETE FROM team_allocations WHERE owner_id IN (SELECT owner_id FROM team WHERE source <> 'historical');
+  DELETE FROM team WHERE source <> 'historical';
+  PERFORM seed_plan_defaults();
   INSERT INTO activity_log(actor, action, detail) VALUES ('system', 'reset_to_source', n);
   RETURN n;
 END $$;

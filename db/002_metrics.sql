@@ -53,10 +53,14 @@ WITH ints AS (SELECT * FROM interactions WHERE occurred_at < cf_cutoff(p)),
 o AS (SELECT * FROM opps_asof(p)),
 q AS (SELECT * FROM qual_asof(p)),
 t AS (SELECT * FROM target_asof(p)),
-pay AS (SELECT count(*) AS n, coalesce(sum(amount_inr),0) AS s FROM payments WHERE received_at < cf_cutoff(p)),
-paysrc AS (SELECT coalesce(sum(amount_inr) FILTER (WHERE source='app'),0) AS app_s,
-                  coalesce(sum(amount_inr) FILTER (WHERE source='simulated'),0) AS sim_s
-           FROM payments WHERE received_at < cf_cutoff(p)),
+-- Cash: only receipts visible at the snapshot. PRIMARY KPI = received before the festival opened.
+pay AS (SELECT count(*) AS n,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1)),0) AS pre,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1) AND source='app'),0) AS pre_app,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1) AND source='simulated'),0) AS pre_sim,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at >= (SELECT event_starts_at FROM event LIMIT 1)),0) AS post,
+  coalesce(sum(amount_inr),0) AS total
+  FROM payments WHERE received_at < cf_cutoff(p)),
 b AS (SELECT
   (SELECT count(*) FROM brands WHERE created_at < cf_cutoff(p)) AS brands_in_research,
   (SELECT count(*) FROM ints WHERE event_type IN ('outreach_sent','introduction_received','web_inbound')) AS outreach_attempts,
@@ -100,13 +104,15 @@ SELECT jsonb_build_object(
   'win_rate_closed', CASE WHEN (b.confirmed_partnerships + b.lost_opportunities + b.withdrawn_opportunities) > 0
        THEN round(b.confirmed_partnerships::numeric / (b.confirmed_partnerships + b.lost_opportunities + b.withdrawn_opportunities), 4) END,
   'days_to_festival', (SELECT days_between(cf_eod(p), event_starts_at) FROM event LIMIT 1),
-  'cash_collected_inr', CASE WHEN pay.n > 0 THEN pay.s END,
-  'cash_collected_recorded_inr', paysrc.app_s,
-  'cash_collected_simulated_inr', paysrc.sim_s,
+  'cash_collected_inr', CASE WHEN pay.n > 0 THEN pay.pre END,
+  'cash_collected_before_festival_recorded_inr', pay.pre_app,
+  'cash_collected_before_festival_simulated_inr', pay.pre_sim,
+  'cash_collected_after_festival_inr', pay.post,
+  'cash_collected_total_inr', CASE WHEN pay.n > 0 THEN pay.total END,
   'cash_collected_note', CASE WHEN pay.n = 0
       THEN 'The source data has no payment or bank-receipt records; confirmed value is not cash received.'
-      ELSE 'Counts only payments recorded in the app (source=app) or demo data (source=simulated); the historical source has no receipts.' END
-) FROM b LEFT JOIN t ON true CROSS JOIN pay CROSS JOIN paysrc
+      ELSE 'cash_collected_inr counts only receipts before the festival opened (the objective). Receipts come from the app (recorded) or demo data (simulated); the historical source has none.' END
+) FROM b LEFT JOIN t ON true CROSS JOIN pay
 $$;
 
 -- ---------------------------------------------------------------- funnel
@@ -300,29 +306,73 @@ $$;
 
 -- ---------------------------------------------------------------- cash layer
 CREATE OR REPLACE FUNCTION cash_summary(p date) RETURNS jsonb LANGUAGE sql STABLE AS $$
-WITH conf AS (SELECT * FROM opps_asof(p) WHERE stage='partner_confirmed' AND support_type='cash'),
-inv AS (SELECT i.*, coalesce((SELECT sum(amount_inr) FROM payments pm WHERE pm.invoice_id=i.invoice_id AND pm.received_at < cf_cutoff(p)),0) AS paid
+WITH fest AS (SELECT event_starts_at AS f FROM event LIMIT 1),
+conf AS (SELECT * FROM opps_asof(p) WHERE stage='partner_confirmed' AND support_type='cash'),
+pm AS (SELECT pm.*, i.opportunity_id FROM payments pm JOIN invoices i USING (invoice_id) WHERE pm.received_at < cf_cutoff(p)),
+inv AS (SELECT i.*, coalesce((SELECT sum(amount_inr) FROM pm WHERE pm.invoice_id=i.invoice_id),0) AS paid
         FROM invoices i WHERE i.issued_at < cf_cutoff(p) AND i.status <> 'void'),
 per_deal AS (
   SELECT c.opportunity_id, c.opportunity_name, c.confirmed_value_inr,
          coalesce((SELECT sum(amount_inr) FROM inv WHERE inv.opportunity_id=c.opportunity_id),0) AS invoiced_inr,
-         coalesce((SELECT sum(paid) FROM inv WHERE inv.opportunity_id=c.opportunity_id),0) AS collected_inr,
+         coalesce((SELECT sum(amount_inr) FROM pm, fest WHERE pm.opportunity_id=c.opportunity_id AND pm.received_at < fest.f),0) AS collected_before_festival_inr,
+         coalesce((SELECT sum(amount_inr) FROM pm WHERE pm.opportunity_id=c.opportunity_id),0) AS collected_total_inr,
          (SELECT min(effective_at) FROM opportunity_history h WHERE h.opportunity_id=c.opportunity_id AND h.stage='partner_confirmed'
             AND h.effective_at < cf_cutoff(p)) AS confirmed_at
-  FROM conf c)
+  FROM conf c),
+-- Deals no longer confirmed at the snapshot (withdrawn/lost) that still hold receipts: refund or dispute risk.
+receipts_on_unconfirmed AS (
+  SELECT o.opportunity_id, o.opportunity_name, o.stage, sum(pm.amount_inr) AS received_inr
+  FROM pm JOIN opps_asof(p) o USING (opportunity_id)
+  WHERE o.stage <> 'partner_confirmed' GROUP BY 1,2,3)
 SELECT jsonb_build_object(
   'as_of', to_char(p,'YYYY-MM-DD'),
+  'festival_starts_at', (SELECT f FROM fest),
   'confirmed_cash_deals', (SELECT count(*) FROM per_deal),
   'confirmed_cash_value_inr', (SELECT coalesce(sum(confirmed_value_inr),0) FROM per_deal),
   'invoiced_inr', (SELECT coalesce(sum(amount_inr),0) FROM inv),
-  'collected_inr', (SELECT coalesce(sum(paid),0) FROM inv),
+  'collected_before_festival_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f),
+  'collected_before_festival_recorded_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f AND pm.source='app'),
+  'collected_before_festival_simulated_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f AND pm.source='simulated'),
+  'collected_after_festival_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at >= fest.f),
+  'collected_total_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm),
   'outstanding_inr', (SELECT coalesce(sum(amount_inr - paid),0) FROM inv),
   'overdue_inr', (SELECT coalesce(sum(amount_inr - paid),0) FROM inv WHERE due_at < cf_cutoff(p) AND paid < amount_inr),
   'uninvoiced_confirmed_inr', (SELECT coalesce(sum(greatest(confirmed_value_inr - invoiced_inr,0)),0) FROM per_deal),
   'deals_without_invoice', (SELECT count(*) FROM per_deal WHERE invoiced_inr = 0),
-  'any_payment_records', EXISTS(SELECT 1 FROM payments),
-  'note', 'Historical source has no invoices or receipts; figures here come only from invoices/payments entered in the app or demo data (each row is labelled by source).',
+  'any_payment_records', EXISTS(SELECT 1 FROM pm),
+  'receipts_on_unconfirmed_deals', (SELECT coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb) FROM receipts_on_unconfirmed r),
+  'note', 'Historical source has no invoices or receipts. Collected figures count only receipts dated on or before the snapshot; the objective counts receipts before the festival opened. Each receipt is labelled recorded (app) or simulated (demo).',
   'deals', (SELECT coalesce(jsonb_agg(to_jsonb(per_deal) ORDER BY confirmed_at), '[]'::jsonb) FROM per_deal)
+)
+$$;
+
+-- ---------------------------------------------------------------- resources
+CREATE OR REPLACE FUNCTION resource_summary() RETURNS jsonb LANGUAGE sql STABLE AS $$
+WITH lines AS (SELECT b.*, s.name AS strategy_name FROM budget_lines b LEFT JOIN strategies s USING (strategy_id)),
+alloc AS (SELECT a.*, t.owner_name FROM team_allocations a JOIN team t USING (owner_id)),
+people AS (SELECT t.owner_id, t.owner_name, t.role, t.hours_per_week,
+                  coalesce((SELECT sum(hours_per_week) FROM team_allocations a WHERE a.owner_id=t.owner_id),0) AS allocated
+           FROM team t)
+SELECT jsonb_build_object(
+  'approved_budget_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr'),
+  'planned_inr', (SELECT coalesce(sum(planned_inr),0) FROM lines),
+  'committed_inr', (SELECT coalesce(sum(committed_inr),0) FROM lines),
+  'spent_inr', (SELECT coalesce(sum(spent_inr),0) FROM lines),
+  'unallocated_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr') - (SELECT coalesce(sum(planned_inr),0) FROM lines),
+  'available_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr') - (SELECT coalesce(sum(committed_inr + spent_inr),0) FROM lines),
+  'lines', (SELECT coalesce(jsonb_agg(to_jsonb(lines) ORDER BY line_id), '[]'::jsonb) FROM lines),
+  'by_strategy', (SELECT coalesce(jsonb_agg(x ORDER BY x->>'sort_order'), '[]'::jsonb) FROM (
+      SELECT jsonb_build_object('strategy_id', s.strategy_id, 'name', s.name, 'sort_order', s.sort_order,
+        'planned_inr', coalesce((SELECT sum(planned_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'committed_inr', coalesce((SELECT sum(committed_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'spent_inr', coalesce((SELECT sum(spent_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'hours_per_week', coalesce((SELECT sum(hours_per_week) FROM team_allocations a WHERE a.strategy_id=s.strategy_id),0)) AS x
+      FROM strategies s) q),
+  'team', (SELECT coalesce(jsonb_agg(to_jsonb(people) || jsonb_build_object('over_allocated', allocated > hours_per_week) ORDER BY owner_name), '[]'::jsonb) FROM people),
+  'allocations', (SELECT coalesce(jsonb_agg(to_jsonb(alloc)), '[]'::jsonb) FROM alloc),
+  'hours_available_per_week', (SELECT coalesce(sum(hours_per_week),0) FROM team),
+  'hours_allocated_per_week', (SELECT coalesce(sum(hours_per_week),0) FROM team_allocations),
+  'note', 'Budget lines and team-hours are planning assumptions entered in the app; the source data has no costs or hours.'
 )
 $$;
 

@@ -4,10 +4,13 @@
 -- Histories are append-only full-state versions; an edit is a new version, never an UPDATE.
 
 -- Safe to re-run: drops only this app's objects (never the schema itself, which Supabase manages).
-DROP TABLE IF EXISTS activity_log, payments, invoices, budget_lines, tasks, campaign_plan, app_config, stage_config,
+DROP TABLE IF EXISTS activity_log, payments, invoices, budget_lines, team_allocations, strategies, tasks, campaign_plan, app_config, stage_config,
   data_quality_log, activations, opportunity_history, opportunities, qualification_history, interactions, contacts,
   brands, sponsor_campaigns, targets, team, event CASCADE;
 DROP SEQUENCE IF EXISTS app_id_seq;
+
+-- Report times in IST. Set at database level because connection poolers ignore per-connection settings.
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Kolkata'); END $$;
 
 -- ---------------------------------------------------------------- reference data
 CREATE TABLE event (
@@ -17,7 +20,9 @@ CREATE TABLE event (
 );
 
 CREATE TABLE team (
-  owner_id text PRIMARY KEY, owner_name text NOT NULL, role text
+  owner_id text PRIMARY KEY, owner_name text NOT NULL, role text,
+  hours_per_week numeric NOT NULL DEFAULT 0 CHECK (hours_per_week >= 0),
+  source text NOT NULL DEFAULT 'historical'
 );
 
 CREATE TABLE targets (
@@ -126,10 +131,28 @@ CREATE TABLE tasks (
   completed_at timestamptz
 );
 
+-- Growth strategies (the five bets plus the capped cold pilot). Used by budget and team-hours.
+CREATE TABLE strategies (
+  strategy_id text PRIMARY KEY, name text NOT NULL, description text, sort_order int
+);
+
+-- Acquisition budget. planned = allocation, committed = agreed but unpaid, spent = paid.
+-- Plan rows are assumptions (source='plan'); rows added in the app are source='app'.
 CREATE TABLE budget_lines (
-  line_id bigserial PRIMARY KEY, category text NOT NULL, strategy text,
-  planned_inr bigint NOT NULL DEFAULT 0, spent_inr bigint NOT NULL DEFAULT 0,
+  line_id bigserial PRIMARY KEY, category text NOT NULL,
+  strategy_id text REFERENCES strategies(strategy_id),
+  planned_inr bigint NOT NULL DEFAULT 0 CHECK (planned_inr >= 0),
+  committed_inr bigint NOT NULL DEFAULT 0 CHECK (committed_inr >= 0),
+  spent_inr bigint NOT NULL DEFAULT 0 CHECK (spent_inr >= 0),
   note text, source text NOT NULL DEFAULT 'plan'
+);
+
+-- Weekly team-hours each person gives to each strategy (assumption-labelled plan, editable).
+CREATE TABLE team_allocations (
+  owner_id text NOT NULL REFERENCES team(owner_id) ON DELETE CASCADE,
+  strategy_id text NOT NULL REFERENCES strategies(strategy_id),
+  hours_per_week numeric NOT NULL CHECK (hours_per_week >= 0),
+  PRIMARY KEY (owner_id, strategy_id)
 );
 
 -- Cash layer. The source dataset has NO receipts: these tables start empty for history and are

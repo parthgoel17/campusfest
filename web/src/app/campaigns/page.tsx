@@ -3,7 +3,8 @@ import { resolveAsOf, type SearchParams } from "@/lib/asof";
 import { pct, rupees } from "@/lib/format";
 import type { Campaign } from "@/lib/types";
 import { ChannelTag, PageHeader } from "@/components/bits";
-import { CampaignPlanDialog } from "@/components/forms";
+import { CampaignPlanDialog, NewCampaignDialog } from "@/components/forms";
+import { team as getTeam } from "@/lib/db";
 
 type FollowUp = { sponsor_campaign_id: string; attempt_no: number; attempts: number; reply_rate: number; positive_rate: number; meeting_rate: number };
 
@@ -14,7 +15,7 @@ function evidence(c: Campaign): { text: string; tone: "good" | "bad" | "neutral"
     return { text: `${c.outreach_attempts} attempts and ${c.opportunities} deals, but no confirmed cash. ${rupees(c.open_pipeline_value_inr, { compact: true })} still open.`, tone: "bad" };
   const closed = c.confirmed + c.lost_or_withdrawn;
   if (closed >= 3 && c.win_rate_closed !== null && c.win_rate_closed >= 0.8)
-    return { text: `${c.confirmed} of ${closed} closed deals won. Output is limited by how many brands enter, not by closing.`, tone: "good" };
+    return { text: `${c.confirmed} of ${closed} closed deals won. Closing is strong among completed deals; check how many qualified brands never got a deal, and acquisition volume, before scaling.`, tone: "good" };
   if (closed < 3 && c.open_opportunities > 0)
     return { text: `Too few closed deals to judge: ${c.confirmed} won, ${c.lost_or_withdrawn} lost, ${c.open_opportunities} still open.`, tone: "neutral" };
   return { text: `${c.confirmed} confirmed from ${c.opportunities} deals.`, tone: "neutral" };
@@ -22,9 +23,10 @@ function evidence(c: Campaign): { text: string; tone: "good" | "bad" | "neutral"
 
 export default async function Campaigns({ searchParams }: { searchParams: SearchParams }) {
   const asOf = await resolveAsOf(searchParams);
-  const [rows, fu] = await Promise.all([
+  const [rows, fu, team] = await Promise.all([
     readFn<Campaign[]>("campaign_performance", asOf),
     readFn<FollowUp[]>("follow_up_effect", asOf),
+    getTeam(),
   ]);
   const followUps = fu.filter((f) => f.attempt_no > 1);
   const followUpSends = followUps.reduce((s, f) => s + f.attempts, 0);
@@ -34,7 +36,8 @@ export default async function Campaigns({ searchParams }: { searchParams: Search
     <>
       <PageHeader
         title="Campaigns"
-        intro="Acquisition results by campaign at this date. Outreach counts use each interaction's campaign; qualified brands use the brand's latest qualification source; deals use the campaign recorded when the deal was opened."
+        intro="Acquisition results by campaign at this date. Outreach counts use each interaction's campaign; qualified brands use the brand's latest qualification source; deals use the campaign recorded when the deal was opened. Results show association, not proof that a channel caused a deal."
+        actions={<NewCampaignDialog team={team} asOf={asOf} />}
       />
       <div className="panel mb-5 overflow-x-auto">
         <table className="data">
@@ -74,9 +77,11 @@ export default async function Campaigns({ searchParams }: { searchParams: Search
       <section className="panel p-5" aria-labelledby="fu-h">
         <h2 id="fu-h">Do follow-up messages work?</h2>
         <p className="mb-3 text-sm text-muted">
-          {followUpSends > 0
-            ? `${followUpSends} repeat messages to the same contact produced ${followUpReplies} replies. First messages are where every reply came from.`
-            : "No repeat messages at this date."}
+          {followUpSends === 0
+            ? "No repeat messages at this date."
+            : followUpReplies === 0
+              ? `${followUpSends} repeat messages to the same contact produced no replies; every reply at this date came from a first message.`
+              : `${followUpSends} repeat messages to the same contact produced ${followUpReplies} replies (${Math.round((100 * followUpReplies) / followUpSends)}%). Compare with first-message reply rates below.`}
         </p>
         <table className="data max-w-3xl">
           <thead><tr><th>Campaign</th><th className="num">Message</th><th className="num">Sent</th><th className="num">Replied</th><th className="num">Positive</th><th className="num">Meeting held</th></tr></thead>

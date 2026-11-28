@@ -8,10 +8,13 @@
 -- Histories are append-only full-state versions; an edit is a new version, never an UPDATE.
 
 -- Safe to re-run: drops only this app's objects (never the schema itself, which Supabase manages).
-DROP TABLE IF EXISTS activity_log, payments, invoices, budget_lines, tasks, campaign_plan, app_config, stage_config,
+DROP TABLE IF EXISTS activity_log, payments, invoices, budget_lines, team_allocations, strategies, tasks, campaign_plan, app_config, stage_config,
   data_quality_log, activations, opportunity_history, opportunities, qualification_history, interactions, contacts,
   brands, sponsor_campaigns, targets, team, event CASCADE;
 DROP SEQUENCE IF EXISTS app_id_seq;
+
+-- Report times in IST. Set at database level because connection poolers ignore per-connection settings.
+DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), 'Asia/Kolkata'); END $$;
 
 -- ---------------------------------------------------------------- reference data
 CREATE TABLE event (
@@ -21,7 +24,9 @@ CREATE TABLE event (
 );
 
 CREATE TABLE team (
-  owner_id text PRIMARY KEY, owner_name text NOT NULL, role text
+  owner_id text PRIMARY KEY, owner_name text NOT NULL, role text,
+  hours_per_week numeric NOT NULL DEFAULT 0 CHECK (hours_per_week >= 0),
+  source text NOT NULL DEFAULT 'historical'
 );
 
 CREATE TABLE targets (
@@ -130,10 +135,28 @@ CREATE TABLE tasks (
   completed_at timestamptz
 );
 
+-- Growth strategies (the five bets plus the capped cold pilot). Used by budget and team-hours.
+CREATE TABLE strategies (
+  strategy_id text PRIMARY KEY, name text NOT NULL, description text, sort_order int
+);
+
+-- Acquisition budget. planned = allocation, committed = agreed but unpaid, spent = paid.
+-- Plan rows are assumptions (source='plan'); rows added in the app are source='app'.
 CREATE TABLE budget_lines (
-  line_id bigserial PRIMARY KEY, category text NOT NULL, strategy text,
-  planned_inr bigint NOT NULL DEFAULT 0, spent_inr bigint NOT NULL DEFAULT 0,
+  line_id bigserial PRIMARY KEY, category text NOT NULL,
+  strategy_id text REFERENCES strategies(strategy_id),
+  planned_inr bigint NOT NULL DEFAULT 0 CHECK (planned_inr >= 0),
+  committed_inr bigint NOT NULL DEFAULT 0 CHECK (committed_inr >= 0),
+  spent_inr bigint NOT NULL DEFAULT 0 CHECK (spent_inr >= 0),
   note text, source text NOT NULL DEFAULT 'plan'
+);
+
+-- Weekly team-hours each person gives to each strategy (assumption-labelled plan, editable).
+CREATE TABLE team_allocations (
+  owner_id text NOT NULL REFERENCES team(owner_id) ON DELETE CASCADE,
+  strategy_id text NOT NULL REFERENCES strategies(strategy_id),
+  hours_per_week numeric NOT NULL CHECK (hours_per_week >= 0),
+  PRIMARY KEY (owner_id, strategy_id)
 );
 
 -- Cash layer. The source dataset has NO receipts: these tables start empty for history and are
@@ -222,10 +245,14 @@ WITH ints AS (SELECT * FROM interactions WHERE occurred_at < cf_cutoff(p)),
 o AS (SELECT * FROM opps_asof(p)),
 q AS (SELECT * FROM qual_asof(p)),
 t AS (SELECT * FROM target_asof(p)),
-pay AS (SELECT count(*) AS n, coalesce(sum(amount_inr),0) AS s FROM payments WHERE received_at < cf_cutoff(p)),
-paysrc AS (SELECT coalesce(sum(amount_inr) FILTER (WHERE source='app'),0) AS app_s,
-                  coalesce(sum(amount_inr) FILTER (WHERE source='simulated'),0) AS sim_s
-           FROM payments WHERE received_at < cf_cutoff(p)),
+-- Cash: only receipts visible at the snapshot. PRIMARY KPI = received before the festival opened.
+pay AS (SELECT count(*) AS n,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1)),0) AS pre,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1) AND source='app'),0) AS pre_app,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at < (SELECT event_starts_at FROM event LIMIT 1) AND source='simulated'),0) AS pre_sim,
+  coalesce(sum(amount_inr) FILTER (WHERE received_at >= (SELECT event_starts_at FROM event LIMIT 1)),0) AS post,
+  coalesce(sum(amount_inr),0) AS total
+  FROM payments WHERE received_at < cf_cutoff(p)),
 b AS (SELECT
   (SELECT count(*) FROM brands WHERE created_at < cf_cutoff(p)) AS brands_in_research,
   (SELECT count(*) FROM ints WHERE event_type IN ('outreach_sent','introduction_received','web_inbound')) AS outreach_attempts,
@@ -269,13 +296,15 @@ SELECT jsonb_build_object(
   'win_rate_closed', CASE WHEN (b.confirmed_partnerships + b.lost_opportunities + b.withdrawn_opportunities) > 0
        THEN round(b.confirmed_partnerships::numeric / (b.confirmed_partnerships + b.lost_opportunities + b.withdrawn_opportunities), 4) END,
   'days_to_festival', (SELECT days_between(cf_eod(p), event_starts_at) FROM event LIMIT 1),
-  'cash_collected_inr', CASE WHEN pay.n > 0 THEN pay.s END,
-  'cash_collected_recorded_inr', paysrc.app_s,
-  'cash_collected_simulated_inr', paysrc.sim_s,
+  'cash_collected_inr', CASE WHEN pay.n > 0 THEN pay.pre END,
+  'cash_collected_before_festival_recorded_inr', pay.pre_app,
+  'cash_collected_before_festival_simulated_inr', pay.pre_sim,
+  'cash_collected_after_festival_inr', pay.post,
+  'cash_collected_total_inr', CASE WHEN pay.n > 0 THEN pay.total END,
   'cash_collected_note', CASE WHEN pay.n = 0
       THEN 'The source data has no payment or bank-receipt records; confirmed value is not cash received.'
-      ELSE 'Counts only payments recorded in the app (source=app) or demo data (source=simulated); the historical source has no receipts.' END
-) FROM b LEFT JOIN t ON true CROSS JOIN pay CROSS JOIN paysrc
+      ELSE 'cash_collected_inr counts only receipts before the festival opened (the objective). Receipts come from the app (recorded) or demo data (simulated); the historical source has none.' END
+) FROM b LEFT JOIN t ON true CROSS JOIN pay
 $$;
 
 -- ---------------------------------------------------------------- funnel
@@ -469,29 +498,73 @@ $$;
 
 -- ---------------------------------------------------------------- cash layer
 CREATE OR REPLACE FUNCTION cash_summary(p date) RETURNS jsonb LANGUAGE sql STABLE AS $$
-WITH conf AS (SELECT * FROM opps_asof(p) WHERE stage='partner_confirmed' AND support_type='cash'),
-inv AS (SELECT i.*, coalesce((SELECT sum(amount_inr) FROM payments pm WHERE pm.invoice_id=i.invoice_id AND pm.received_at < cf_cutoff(p)),0) AS paid
+WITH fest AS (SELECT event_starts_at AS f FROM event LIMIT 1),
+conf AS (SELECT * FROM opps_asof(p) WHERE stage='partner_confirmed' AND support_type='cash'),
+pm AS (SELECT pm.*, i.opportunity_id FROM payments pm JOIN invoices i USING (invoice_id) WHERE pm.received_at < cf_cutoff(p)),
+inv AS (SELECT i.*, coalesce((SELECT sum(amount_inr) FROM pm WHERE pm.invoice_id=i.invoice_id),0) AS paid
         FROM invoices i WHERE i.issued_at < cf_cutoff(p) AND i.status <> 'void'),
 per_deal AS (
   SELECT c.opportunity_id, c.opportunity_name, c.confirmed_value_inr,
          coalesce((SELECT sum(amount_inr) FROM inv WHERE inv.opportunity_id=c.opportunity_id),0) AS invoiced_inr,
-         coalesce((SELECT sum(paid) FROM inv WHERE inv.opportunity_id=c.opportunity_id),0) AS collected_inr,
+         coalesce((SELECT sum(amount_inr) FROM pm, fest WHERE pm.opportunity_id=c.opportunity_id AND pm.received_at < fest.f),0) AS collected_before_festival_inr,
+         coalesce((SELECT sum(amount_inr) FROM pm WHERE pm.opportunity_id=c.opportunity_id),0) AS collected_total_inr,
          (SELECT min(effective_at) FROM opportunity_history h WHERE h.opportunity_id=c.opportunity_id AND h.stage='partner_confirmed'
             AND h.effective_at < cf_cutoff(p)) AS confirmed_at
-  FROM conf c)
+  FROM conf c),
+-- Deals no longer confirmed at the snapshot (withdrawn/lost) that still hold receipts: refund or dispute risk.
+receipts_on_unconfirmed AS (
+  SELECT o.opportunity_id, o.opportunity_name, o.stage, sum(pm.amount_inr) AS received_inr
+  FROM pm JOIN opps_asof(p) o USING (opportunity_id)
+  WHERE o.stage <> 'partner_confirmed' GROUP BY 1,2,3)
 SELECT jsonb_build_object(
   'as_of', to_char(p,'YYYY-MM-DD'),
+  'festival_starts_at', (SELECT f FROM fest),
   'confirmed_cash_deals', (SELECT count(*) FROM per_deal),
   'confirmed_cash_value_inr', (SELECT coalesce(sum(confirmed_value_inr),0) FROM per_deal),
   'invoiced_inr', (SELECT coalesce(sum(amount_inr),0) FROM inv),
-  'collected_inr', (SELECT coalesce(sum(paid),0) FROM inv),
+  'collected_before_festival_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f),
+  'collected_before_festival_recorded_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f AND pm.source='app'),
+  'collected_before_festival_simulated_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at < fest.f AND pm.source='simulated'),
+  'collected_after_festival_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm, fest WHERE pm.received_at >= fest.f),
+  'collected_total_inr', (SELECT coalesce(sum(amount_inr),0) FROM pm),
   'outstanding_inr', (SELECT coalesce(sum(amount_inr - paid),0) FROM inv),
   'overdue_inr', (SELECT coalesce(sum(amount_inr - paid),0) FROM inv WHERE due_at < cf_cutoff(p) AND paid < amount_inr),
   'uninvoiced_confirmed_inr', (SELECT coalesce(sum(greatest(confirmed_value_inr - invoiced_inr,0)),0) FROM per_deal),
   'deals_without_invoice', (SELECT count(*) FROM per_deal WHERE invoiced_inr = 0),
-  'any_payment_records', EXISTS(SELECT 1 FROM payments),
-  'note', 'Historical source has no invoices or receipts; figures here come only from invoices/payments entered in the app or demo data (each row is labelled by source).',
+  'any_payment_records', EXISTS(SELECT 1 FROM pm),
+  'receipts_on_unconfirmed_deals', (SELECT coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb) FROM receipts_on_unconfirmed r),
+  'note', 'Historical source has no invoices or receipts. Collected figures count only receipts dated on or before the snapshot; the objective counts receipts before the festival opened. Each receipt is labelled recorded (app) or simulated (demo).',
   'deals', (SELECT coalesce(jsonb_agg(to_jsonb(per_deal) ORDER BY confirmed_at), '[]'::jsonb) FROM per_deal)
+)
+$$;
+
+-- ---------------------------------------------------------------- resources
+CREATE OR REPLACE FUNCTION resource_summary() RETURNS jsonb LANGUAGE sql STABLE AS $$
+WITH lines AS (SELECT b.*, s.name AS strategy_name FROM budget_lines b LEFT JOIN strategies s USING (strategy_id)),
+alloc AS (SELECT a.*, t.owner_name FROM team_allocations a JOIN team t USING (owner_id)),
+people AS (SELECT t.owner_id, t.owner_name, t.role, t.hours_per_week,
+                  coalesce((SELECT sum(hours_per_week) FROM team_allocations a WHERE a.owner_id=t.owner_id),0) AS allocated
+           FROM team t)
+SELECT jsonb_build_object(
+  'approved_budget_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr'),
+  'planned_inr', (SELECT coalesce(sum(planned_inr),0) FROM lines),
+  'committed_inr', (SELECT coalesce(sum(committed_inr),0) FROM lines),
+  'spent_inr', (SELECT coalesce(sum(spent_inr),0) FROM lines),
+  'unallocated_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr') - (SELECT coalesce(sum(planned_inr),0) FROM lines),
+  'available_inr', (SELECT value FROM app_config WHERE key='acquisition_budget_inr') - (SELECT coalesce(sum(committed_inr + spent_inr),0) FROM lines),
+  'lines', (SELECT coalesce(jsonb_agg(to_jsonb(lines) ORDER BY line_id), '[]'::jsonb) FROM lines),
+  'by_strategy', (SELECT coalesce(jsonb_agg(x ORDER BY x->>'sort_order'), '[]'::jsonb) FROM (
+      SELECT jsonb_build_object('strategy_id', s.strategy_id, 'name', s.name, 'sort_order', s.sort_order,
+        'planned_inr', coalesce((SELECT sum(planned_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'committed_inr', coalesce((SELECT sum(committed_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'spent_inr', coalesce((SELECT sum(spent_inr) FROM budget_lines b WHERE b.strategy_id=s.strategy_id),0),
+        'hours_per_week', coalesce((SELECT sum(hours_per_week) FROM team_allocations a WHERE a.strategy_id=s.strategy_id),0)) AS x
+      FROM strategies s) q),
+  'team', (SELECT coalesce(jsonb_agg(to_jsonb(people) || jsonb_build_object('over_allocated', allocated > hours_per_week) ORDER BY owner_name), '[]'::jsonb) FROM people),
+  'allocations', (SELECT coalesce(jsonb_agg(to_jsonb(alloc)), '[]'::jsonb) FROM alloc),
+  'hours_available_per_week', (SELECT coalesce(sum(hours_per_week),0) FROM team),
+  'hours_allocated_per_week', (SELECT coalesce(sum(hours_per_week),0) FROM team_allocations),
+  'note', 'Budget lines and team-hours are planning assumptions entered in the app; the source data has no costs or hours.'
 )
 $$;
 
@@ -663,16 +736,22 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------- cash layer
+-- Rules: invoice only a deal confirmed on the issue date; total invoiced <= confirmed value; no payment
+-- before the invoice was issued, on a void invoice, or beyond the open balance. Row locks serialise
+-- concurrent submissions so two payments cannot both pass the balance check.
 CREATE OR REPLACE FUNCTION app_create_invoice(
   p_opportunity_id text, p_amount bigint, p_issued date, p_due date, p_terms text DEFAULT NULL,
   p_source text DEFAULT 'app', p_actor text DEFAULT 'user'
 ) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE o record; already bigint; i invoices;
 BEGIN
+  PERFORM 1 FROM opportunities WHERE opportunity_id = p_opportunity_id FOR UPDATE;
   SELECT * INTO o FROM opps_asof(p_issued) WHERE opportunity_id = p_opportunity_id;
   IF NOT FOUND OR o.stage <> 'partner_confirmed' THEN
     RAISE EXCEPTION 'Opportunity % is not a confirmed partnership as of %', p_opportunity_id, p_issued; END IF;
   IF o.support_type <> 'cash' THEN RAISE EXCEPTION 'In-kind partnerships are not invoiced for cash'; END IF;
+  IF p_amount IS NULL OR p_amount <= 0 THEN RAISE EXCEPTION 'Invoice amount must be positive'; END IF;
+  IF p_due < p_issued THEN RAISE EXCEPTION 'Due date (%) is before the issue date (%)', p_due, p_issued; END IF;
   SELECT coalesce(sum(amount_inr),0) INTO already FROM invoices WHERE opportunity_id = p_opportunity_id AND status <> 'void';
   IF already + p_amount > o.confirmed_value_inr THEN
     RAISE EXCEPTION 'Invoices (%) would exceed confirmed value (%)', already + p_amount, o.confirmed_value_inr; END IF;
@@ -685,17 +764,159 @@ END $$;
 CREATE OR REPLACE FUNCTION app_record_payment(
   p_invoice_id bigint, p_amount bigint, p_received date, p_source text DEFAULT 'app', p_actor text DEFAULT 'user'
 ) RETURNS jsonb LANGUAGE plpgsql AS $$
-DECLARE i invoices; paid bigint; pm payments;
+DECLARE i invoices; paid bigint; pm payments; ts timestamptz; fest timestamptz; stage_now text; notes text[] := ARRAY[]::text[];
 BEGIN
-  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id;
+  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Invoice % not found', p_invoice_id; END IF;
+  IF i.status = 'void' THEN RAISE EXCEPTION 'Invoice % is void; payments cannot be recorded against it', p_invoice_id; END IF;
+  IF p_amount IS NULL OR p_amount <= 0 THEN RAISE EXCEPTION 'Payment amount must be positive'; END IF;
+  ts := app_ts(p_received);
+  IF p_received < (i.issued_at AT TIME ZONE 'Asia/Kolkata')::date THEN
+    RAISE EXCEPTION 'Payment date % is before invoice % was issued (%). Record the payment on or after the issue date.',
+      p_received, p_invoice_id, (i.issued_at AT TIME ZONE 'Asia/Kolkata')::date; END IF;
+  ts := greatest(ts, i.issued_at);  -- same-day payment: never timestamp it before the invoice
   SELECT coalesce(sum(amount_inr),0) INTO paid FROM payments WHERE invoice_id = p_invoice_id;
   IF paid + p_amount > i.amount_inr THEN RAISE EXCEPTION 'Payment exceeds outstanding amount (%)', i.amount_inr - paid; END IF;
-  INSERT INTO payments(invoice_id, amount_inr, received_at, source) VALUES (p_invoice_id, p_amount, app_ts(p_received), p_source)
-  RETURNING * INTO pm;
+  INSERT INTO payments(invoice_id, amount_inr, received_at, source) VALUES (p_invoice_id, p_amount, ts, p_source) RETURNING * INTO pm;
   IF paid + p_amount = i.amount_inr THEN UPDATE invoices SET status = 'paid' WHERE invoice_id = p_invoice_id; END IF;
+  SELECT event_starts_at INTO fest FROM event LIMIT 1;
+  IF ts >= fest THEN notes := notes || 'Received after the festival opened: counts toward total cash, not the pre-festival objective.'::text; END IF;
+  SELECT stage INTO stage_now FROM opps_asof(p_received) WHERE opportunity_id = i.opportunity_id;
+  IF stage_now IS DISTINCT FROM 'partner_confirmed' THEN
+    notes := notes || format('The partnership is %s on this date: the receipt is kept and flagged as refund or dispute risk.', coalesce(stage_now,'unknown')); END IF;
   PERFORM app_log(p_actor, 'record_payment', 'invoice', p_invoice_id::text, to_jsonb(pm));
-  RETURN to_jsonb(pm);
+  RETURN to_jsonb(pm) || jsonb_build_object('warning', CASE WHEN cardinality(notes) > 0 THEN array_to_string(notes, ' ') END);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_void_invoice(p_invoice_id bigint, p_reason text DEFAULT NULL, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE i invoices;
+BEGIN
+  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Invoice % not found', p_invoice_id; END IF;
+  IF EXISTS (SELECT 1 FROM payments WHERE invoice_id = p_invoice_id) THEN
+    RAISE EXCEPTION 'Invoice % has payments recorded; it cannot be voided (receipts are kept for refunds or disputes)', p_invoice_id; END IF;
+  UPDATE invoices SET status = 'void', terms = trim(coalesce(terms,'') || ' [void: ' || coalesce(p_reason,'no reason given') || ']')
+  WHERE invoice_id = p_invoice_id RETURNING * INTO i;
+  PERFORM app_log(p_actor, 'void_invoice', 'invoice', p_invoice_id::text, jsonb_build_object('reason', p_reason));
+  RETURN to_jsonb(i);
+END $$;
+
+-- ---------------------------------------------------------------- campaigns, budget, team
+CREATE OR REPLACE FUNCTION app_create_campaign(
+  p_name text, p_channel text, p_owner_id text, p_start date, p_end date,
+  p_objective text DEFAULT NULL, p_audience text DEFAULT NULL, p_budget_inr bigint DEFAULT 0,
+  p_status text DEFAULT 'experiment', p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE cid text := app_new_id('SC');
+BEGIN
+  IF coalesce(trim(p_name),'') = '' THEN RAISE EXCEPTION 'Campaign name is required'; END IF;
+  IF p_channel NOT IN ('email','linkedin','introduction','web_inbound') THEN
+    RAISE EXCEPTION 'Channel must be email, linkedin, introduction or web_inbound'; END IF;
+  IF p_end < p_start THEN RAISE EXCEPTION 'End date is before start date'; END IF;
+  INSERT INTO sponsor_campaigns(sponsor_campaign_id, campaign_name, channel, objective, audience, owner_id,
+                                planned_start_at, planned_end_at, created_at, source)
+  VALUES (cid, p_name, p_channel, p_objective, p_audience, p_owner_id,
+          (p_start::timestamp AT TIME ZONE 'Asia/Kolkata'), cf_eod(p_end), app_ts(p_start), 'app');
+  INSERT INTO campaign_plan(sponsor_campaign_id, status, budget_inr, updated_by) VALUES (cid, p_status, coalesce(p_budget_inr,0), p_actor);
+  PERFORM app_log(p_actor, 'create_campaign', 'campaign', cid, jsonb_build_object('name', p_name, 'channel', p_channel, 'budget', p_budget_inr));
+  RETURN jsonb_build_object('sponsor_campaign_id', cid, 'campaign_name', p_name);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_upsert_budget_line(
+  p_line_id bigint DEFAULT NULL, p_category text DEFAULT NULL, p_strategy_id text DEFAULT NULL,
+  p_planned_inr bigint DEFAULT NULL, p_committed_inr bigint DEFAULT NULL, p_spent_inr bigint DEFAULT NULL,
+  p_note text DEFAULT NULL, p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE b budget_lines; approved numeric; planned numeric; used numeric; w text[] := ARRAY[]::text[];
+BEGIN
+  IF p_line_id IS NULL THEN
+    IF coalesce(trim(p_category),'') = '' THEN RAISE EXCEPTION 'Category is required'; END IF;
+    INSERT INTO budget_lines(category, strategy_id, planned_inr, committed_inr, spent_inr, note, source)
+    VALUES (p_category, nullif(p_strategy_id,''), coalesce(p_planned_inr,0), coalesce(p_committed_inr,0), coalesce(p_spent_inr,0), p_note, 'app')
+    RETURNING * INTO b;
+  ELSE
+    UPDATE budget_lines SET category = coalesce(p_category, category),
+      strategy_id = CASE WHEN p_strategy_id IS NULL THEN strategy_id ELSE nullif(p_strategy_id,'') END,
+      planned_inr = coalesce(p_planned_inr, planned_inr), committed_inr = coalesce(p_committed_inr, committed_inr),
+      spent_inr = coalesce(p_spent_inr, spent_inr), note = coalesce(p_note, note)
+    WHERE line_id = p_line_id RETURNING * INTO b;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Budget line % not found', p_line_id; END IF;
+  END IF;
+  SELECT value INTO approved FROM app_config WHERE key = 'acquisition_budget_inr';
+  SELECT sum(planned_inr), sum(committed_inr + spent_inr) INTO planned, used FROM budget_lines;
+  IF planned > approved THEN w := w || format('Planned allocations (₹%s) exceed the approved budget (₹%s).', planned, approved); END IF;
+  IF used > approved THEN w := w || format('Committed plus spent (₹%s) exceeds the approved budget (₹%s).', used, approved); END IF;
+  IF b.committed_inr + b.spent_inr > b.planned_inr THEN w := w || format('This line has used more than its plan (₹%s of ₹%s).', b.committed_inr + b.spent_inr, b.planned_inr); END IF;
+  PERFORM app_log(p_actor, 'upsert_budget_line', 'budget_line', b.line_id::text, to_jsonb(b));
+  RETURN to_jsonb(b) || jsonb_build_object('warning', CASE WHEN cardinality(w) > 0 THEN array_to_string(w, ' ') END);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_set_team_member(
+  p_owner_id text DEFAULT NULL, p_owner_name text DEFAULT NULL, p_role text DEFAULT NULL,
+  p_hours_per_week numeric DEFAULT NULL, p_actor text DEFAULT 'user'
+) RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE t team;
+BEGIN
+  IF p_owner_id IS NULL THEN
+    IF coalesce(trim(p_owner_name),'') = '' THEN RAISE EXCEPTION 'Name is required'; END IF;
+    INSERT INTO team(owner_id, owner_name, role, hours_per_week, source)
+    VALUES (app_new_id('T'), p_owner_name, p_role, coalesce(p_hours_per_week,0), 'app') RETURNING * INTO t;
+  ELSE
+    UPDATE team SET owner_name = coalesce(p_owner_name, owner_name), role = coalesce(p_role, role),
+      hours_per_week = coalesce(p_hours_per_week, hours_per_week)
+    WHERE owner_id = p_owner_id RETURNING * INTO t;
+    IF NOT FOUND THEN RAISE EXCEPTION 'Team member % not found', p_owner_id; END IF;
+  END IF;
+  PERFORM app_log(p_actor, 'set_team_member', 'team', t.owner_id, to_jsonb(t));
+  RETURN to_jsonb(t);
+END $$;
+
+CREATE OR REPLACE FUNCTION app_set_allocation(p_owner_id text, p_strategy_id text, p_hours_per_week numeric, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE avail numeric; alloc numeric;
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM team WHERE owner_id = p_owner_id) THEN RAISE EXCEPTION 'Team member % not found', p_owner_id; END IF;
+  IF NOT EXISTS (SELECT 1 FROM strategies WHERE strategy_id = p_strategy_id) THEN RAISE EXCEPTION 'Strategy % not found', p_strategy_id; END IF;
+  IF coalesce(p_hours_per_week,0) <= 0 THEN
+    DELETE FROM team_allocations WHERE owner_id = p_owner_id AND strategy_id = p_strategy_id;
+  ELSE
+    INSERT INTO team_allocations VALUES (p_owner_id, p_strategy_id, p_hours_per_week)
+    ON CONFLICT (owner_id, strategy_id) DO UPDATE SET hours_per_week = EXCLUDED.hours_per_week;
+  END IF;
+  SELECT hours_per_week INTO avail FROM team WHERE owner_id = p_owner_id;
+  SELECT coalesce(sum(hours_per_week),0) INTO alloc FROM team_allocations WHERE owner_id = p_owner_id;
+  PERFORM app_log(p_actor, 'set_allocation', 'team', p_owner_id, jsonb_build_object('strategy', p_strategy_id, 'hours', p_hours_per_week));
+  RETURN jsonb_build_object('owner_id', p_owner_id, 'allocated', alloc, 'available', avail,
+    'warning', CASE WHEN alloc > avail THEN format('Allocated %s h/week exceeds the %s h/week this person has available.', alloc, avail) END);
+END $$;
+
+-- Planning defaults (assumptions, not source data). Called by the seed and by reset.
+CREATE OR REPLACE FUNCTION seed_plan_defaults() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM team_allocations; DELETE FROM budget_lines; DELETE FROM strategies;
+  INSERT INTO strategies VALUES
+    ('S1', 'Qualified-to-proposal conversion', 'Open a deal within 4 days of qualification; recover qualified brands left without one', 1),
+    ('S2', 'Cash-first contracting and collection', 'Invoice on confirmation, chase payment, test advance terms', 2),
+    ('S3', 'Warm referral expansion', 'Alumni, creator and existing-partner introductions; capped commission pilot', 3),
+    ('S4', 'Inbound sponsorship engine', 'Sponsorship portal, transparent packages, rapid response', 4),
+    ('S5', 'Value-based packaging and negotiation', 'Packages matched to sponsor goals; premium tier test; no mid-negotiation price raises', 5),
+    ('X1', 'Cold outreach pilot (capped)', 'Max 10% of effort, 20 targeted brands, stop rules', 6);
+  INSERT INTO budget_lines(category, strategy_id, planned_inr, note) VALUES
+    ('Referral commission reserve', 'S3', 25000, '5% of attributable cash received before the festival; external partners only; pilot'),
+    ('Alumni and partner networking', 'S3', 20000, NULL),
+    ('Sponsor meetings and travel', 'S1', 20000, NULL),
+    ('Inbound portal and sales collateral', 'S4', 15000, NULL),
+    ('Prospect research and outreach tools', 'X1', 10000, NULL),
+    ('Experimentation and contingency', NULL, 10000, NULL);
+  UPDATE team SET hours_per_week = 10 WHERE source = 'historical';
+  INSERT INTO team_allocations(owner_id, strategy_id, hours_per_week)
+  SELECT v.owner_id, v.strategy_id, v.h FROM (VALUES
+    ('T01','S3',5),('T01','S1',3),('T01','S2',2),
+    ('T02','S4',5),('T02','X1',3),('T02','S1',2),
+    ('T03','S1',5),('T03','S5',3),('T03','S2',2),
+    ('T05','S3',5),('T05','S1',3),('T05','S2',2)) v(owner_id, strategy_id, h)
+  WHERE v.owner_id IN (SELECT owner_id FROM team);
 END $$;
 
 -- ---------------------------------------------------------------- reset (for graders / demos)
@@ -706,12 +927,19 @@ BEGIN
     'opportunity_versions', (SELECT count(*) FROM opportunity_history WHERE source <> 'historical'),
     'opportunities', (SELECT count(*) FROM opportunities WHERE source <> 'historical'),
     'qualification_versions', (SELECT count(*) FROM qualification_history WHERE source <> 'historical'),
-    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices));
+    'campaigns', (SELECT count(*) FROM sponsor_campaigns WHERE source <> 'historical'),
+    'team_members', (SELECT count(*) FROM team WHERE source <> 'historical'),
+    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices), 'payments', (SELECT count(*) FROM payments));
   DELETE FROM payments; DELETE FROM invoices; DELETE FROM tasks;
   DELETE FROM opportunity_history WHERE source <> 'historical';
   DELETE FROM opportunities WHERE source <> 'historical';
   DELETE FROM qualification_history WHERE source <> 'historical';
-  UPDATE campaign_plan SET status='active', decision=NULL, decision_rationale=NULL, updated_at=now(), updated_by='reset';
+  DELETE FROM campaign_plan WHERE sponsor_campaign_id IN (SELECT sponsor_campaign_id FROM sponsor_campaigns WHERE source <> 'historical');
+  DELETE FROM sponsor_campaigns WHERE source <> 'historical';
+  UPDATE campaign_plan SET status='active', decision=NULL, decision_rationale=NULL, budget_inr=0, updated_at=now(), updated_by='reset';
+  DELETE FROM team_allocations WHERE owner_id IN (SELECT owner_id FROM team WHERE source <> 'historical');
+  DELETE FROM team WHERE source <> 'historical';
+  PERFORM seed_plan_defaults();
   INSERT INTO activity_log(actor, action, detail) VALUES ('system', 'reset_to_source', n);
   RETURN n;
 END $$;
@@ -2892,10 +3120,5 @@ INSERT INTO app_config VALUES ('qualified_to_opp_max_days',4,'Every won warm bra
 INSERT INTO app_config VALUES ('invoice_within_days',1,'Policy: invoice confirmed cash deals within 1 business day');
 INSERT INTO app_config VALUES ('acquisition_budget_inr',100000,'Planned acquisition budget (assumption, not source data)');
 INSERT INTO campaign_plan(sponsor_campaign_id) SELECT sponsor_campaign_id FROM sponsor_campaigns;
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Referral commission reserve','S3 Warm referral expansion',25000,'5% of attributable cash collected, external partners only; pilot');
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Alumni and partner networking','S3 Warm referral expansion',20000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Sponsor meetings and travel','S1 Qualified-to-proposal conversion',20000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Inbound portal and sales collateral','S4 Inbound engine',15000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Prospect research and outreach tools','Cold outreach pilot (capped)',10000,NULL);
-INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ('Experimentation and contingency',NULL,10000,NULL);
+SELECT seed_plan_defaults();  -- strategies, budget lines, team-hours (planning assumptions)
 COMMIT;

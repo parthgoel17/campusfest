@@ -47,7 +47,7 @@ export default async function DataPage() {
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 id="act-h">Changes made in the app</h2>
-            <p className="text-sm text-muted">{counts[0].edits} deal versions, {counts[0].tasks} tasks and {counts[0].invoices} invoices entered so far. Source records are never modified.</p>
+            <p className="text-sm text-muted">{counts[0].edits} deal versions, {counts[0].tasks} tasks and {counts[0].invoices} invoices entered so far. Source records are never modified. Reset also restores campaign decisions and budgets, the budget plan and team hours.</p>
           </div>
           <ResetButton />
         </div>

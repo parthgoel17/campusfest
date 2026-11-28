@@ -154,7 +154,7 @@ def test_write_functions_and_reset(pg):
         inv = call(pg, "app_create_invoice", "O027", 50000, "2025-04-06", "2025-04-10")
         call(pg, "app_record_payment", inv["invoice_id"], 50000, "2025-04-09")
         cs = call(pg, "cash_summary", "2025-04-11")
-        assert cs["collected_inr"] == 50000 and call(pg, "kpis", "2025-04-11")["cash_collected_inr"] == 50000
+        assert cs["collected_before_festival_inr"] == 50000 and call(pg, "kpis", "2025-04-11")["cash_collected_inr"] == 50000
         assert call(pg, "kpis", "2025-04-08")["cash_collected_inr"] is None  # payment on 9 Apr not visible on 8 Apr
         with pytest.raises(psycopg.errors.RaiseException):
             with pg.transaction():

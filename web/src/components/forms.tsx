@@ -3,8 +3,8 @@
 import { useState, useTransition } from "react";
 import { ActionDialog, Field } from "./ui";
 import {
-  createInvoice, createOpportunity, createTask, recordPayment, resetToSource, setCampaignPlan,
-  setQualification, setStage, updateTask,
+  createCampaign, createInvoice, createOpportunity, createTask, recordPayment, resetToSource, setAllocations,
+  setCampaignPlan, setQualification, setStage, setTeamMember, updateTask, upsertBudgetLine, voidInvoice,
 } from "@/app/actions";
 import { STAGES, stageLabel, addDays } from "@/lib/format";
 
@@ -197,5 +197,110 @@ export function ResetButton() {
       </button>
       {msg && <span role="status" className="text-sm text-muted">{msg}</span>}
     </div>
+  );
+}
+
+export function VoidInvoiceButton({ id }: { id: number }) {
+  const [pending, start] = useTransition();
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <span>
+      <button type="button" className="btn btn-ghost py-1" disabled={pending}
+        onClick={() => {
+          const reason = window.prompt("Why is this invoice being voided?");
+          if (!reason) return;
+          start(async () => { const r = await voidInvoice(id, reason); setErr(r.ok ? null : r.error); });
+        }}>
+        {pending ? "Voiding…" : "Void"}
+      </button>
+      {err && <span className="ml-1 text-xs text-brick">{err}</span>}
+    </span>
+  );
+}
+
+export function NewCampaignDialog({ team, asOf }: { team: TeamMember[]; asOf: string }) {
+  return (
+    <ActionDialog trigger="New campaign" triggerClass="btn btn-primary" title="New acquisition campaign" submitLabel="Create campaign" action={createCampaign}
+      successText="Campaign created">
+      <Field label="Name"><input name="name" required className="input" placeholder="e.g. Alumni founders dinner" /></Field>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Channel">
+          <select name="channel" className="input" defaultValue="introduction">
+            <option value="introduction">Introduction (warm)</option>
+            <option value="web_inbound">Inbound form (warm)</option>
+            <option value="email">Email (cold)</option>
+            <option value="linkedin">LinkedIn (cold)</option>
+          </select>
+        </Field>
+        <Field label="Owner"><OwnerSelect team={team} /></Field>
+        <Field label="Starts"><input name="start" type="date" defaultValue={asOf} className="input" required /></Field>
+        <Field label="Ends"><input name="end" type="date" defaultValue={addDays(asOf, 28)} className="input" required /></Field>
+        <Field label="Budget (₹)"><input name="budget_inr" type="number" min={0} defaultValue={0} className="input" /></Field>
+        <Field label="Status">
+          <select name="status" className="input" defaultValue="experiment"><option value="experiment">Experiment</option><option value="active">Active</option></select>
+        </Field>
+      </div>
+      <Field label="Objective"><input name="objective" className="input" placeholder="What should this campaign produce, and by when?" /></Field>
+      <Field label="Audience"><input name="audience" className="input" placeholder="Who it targets" /></Field>
+    </ActionDialog>
+  );
+}
+
+type StrategyOpt = { strategy_id: string; name: string };
+
+export function BudgetLineDialog({ line, strategies }: {
+  line?: { line_id: number; category: string; strategy_id: string | null; planned_inr: number; committed_inr: number; spent_inr: number; note: string | null };
+  strategies: StrategyOpt[];
+}) {
+  return (
+    <ActionDialog trigger={line ? "Edit" : "Add budget line"} triggerClass={line ? "btn py-1" : "btn"} title={line ? `Edit ${line.category}` : "Add budget line"}
+      submitLabel={line ? "Save line" : "Add line"} action={upsertBudgetLine} successText="Saved">
+      {line && <input type="hidden" name="line_id" value={line.line_id} />}
+      <Field label="Category"><input name="category" required className="input" defaultValue={line?.category} /></Field>
+      <Field label="Strategy">
+        <select name="strategy_id" className="input" defaultValue={line?.strategy_id ?? ""}>
+          <option value="">Not tied to a strategy</option>
+          {strategies.map((s) => <option key={s.strategy_id} value={s.strategy_id}>{s.strategy_id} {s.name}</option>)}
+        </select>
+      </Field>
+      <div className="grid grid-cols-3 gap-3">
+        <Field label="Planned (₹)"><input name="planned_inr" type="number" min={0} defaultValue={line?.planned_inr ?? 0} className="input" /></Field>
+        <Field label="Committed (₹)"><input name="committed_inr" type="number" min={0} defaultValue={line?.committed_inr ?? 0} className="input" /></Field>
+        <Field label="Spent (₹)"><input name="spent_inr" type="number" min={0} defaultValue={line?.spent_inr ?? 0} className="input" /></Field>
+      </div>
+      <p className="text-sm text-muted">Committed means agreed but not yet paid. Spent means paid.</p>
+      <Field label="Note"><input name="note" className="input" defaultValue={line?.note ?? ""} /></Field>
+    </ActionDialog>
+  );
+}
+
+export function TeamMemberDialog({ member }: { member?: { owner_id: string; owner_name: string; role: string | null; hours_per_week: number } }) {
+  return (
+    <ActionDialog trigger={member ? "Edit" : "Add person"} triggerClass={member ? "btn py-1" : "btn"} title={member ? `Edit ${member.owner_name}` : "Add team member"}
+      submitLabel={member ? "Save" : "Add person"} action={setTeamMember} successText="Saved">
+      {member && <input type="hidden" name="owner_id" value={member.owner_id} />}
+      <Field label="Name"><input name="owner_name" required className="input" defaultValue={member?.owner_name} /></Field>
+      <Field label="Role"><input name="role" className="input" defaultValue={member?.role ?? ""} placeholder="e.g. Closer, finance, operations" /></Field>
+      <Field label="Hours available per week"><input name="hours_per_week" type="number" min={0} step={0.5} defaultValue={member?.hours_per_week ?? 10} className="input" /></Field>
+    </ActionDialog>
+  );
+}
+
+export function AllocationDialog({ member, strategies, current }: {
+  member: { owner_id: string; owner_name: string; hours_per_week: number };
+  strategies: StrategyOpt[]; current: Record<string, number>;
+}) {
+  return (
+    <ActionDialog trigger="Allocate hours" triggerClass="btn py-1" title={`Weekly hours for ${member.owner_name}`} submitLabel="Save hours" action={setAllocations} successText="Saved">
+      <input type="hidden" name="owner_id" value={member.owner_id} />
+      <p className="text-sm text-muted">{member.owner_name} has {member.hours_per_week} hours a week available.</p>
+      <div className="grid grid-cols-2 gap-3">
+        {strategies.map((s) => (
+          <Field key={s.strategy_id} label={`${s.strategy_id} ${s.name}`}>
+            <input name={`h_${s.strategy_id}`} type="number" min={0} step={0.5} defaultValue={current[s.strategy_id] ?? 0} className="input" />
+          </Field>
+        ))}
+      </div>
+    </ActionDialog>
   );
 }

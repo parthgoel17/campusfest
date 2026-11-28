@@ -10,6 +10,7 @@ const ITEMS = [
   { href: "/campaigns", label: "Campaigns" },
   { href: "/cash", label: "Cash" },
   { href: "/tasks", label: "Tasks" },
+  { href: "/resources", label: "Budget & team" },
   { href: "/data", label: "Data & audit" },
 ];
 

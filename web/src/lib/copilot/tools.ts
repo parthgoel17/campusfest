@@ -11,7 +11,7 @@ export type Proposal =
 const date = { type: "string", description: "Snapshot date YYYY-MM-DD (end of day IST). Omit to use the date the user is viewing." };
 
 export const TOOL_DECLARATIONS = [
-  { name: "get_kpis", description: "Headline metrics at a date: brands, outreach, qualified brands vs goal, opportunities, proposals, confirmed partnerships vs goal, confirmed cash/in-kind value, open pipeline, lost/withdrawn, win rate, days to festival, cash collected (null when no receipts exist).", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
+  { name: "get_kpis", description: "Headline metrics at a date: brands, outreach, qualified brands vs goal, opportunities, proposals, confirmed partnerships vs goal, confirmed cash/in-kind value, open pipeline, lost/withdrawn, win rate, days to festival, cash_collected_inr = cash received BEFORE THE FESTIVAL (the objective; null when no receipts exist), plus after-festival and total receipts, split into recorded (app) and simulated (demo).", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_funnel", description: "Stage-by-stage funnel counts and conversion from the previous stage at a date.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_campaign_performance", description: "Per acquisition campaign: attempts, follow-ups, replies, reply rate, meetings, qualified brands, deals, open/confirmed/lost, confirmed cash value, open pipeline value, win rate, plus the team's saved plan status/decision/budget.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_follow_up_effect", description: "Reply, positive-reply and meeting rates by message number (1st, 2nd, 3rd touch to the same contact) per campaign.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
@@ -26,9 +26,10 @@ export const TOOL_DECLARATIONS = [
   { name: "get_breakdown", description: "Deal outcomes grouped by owner, industry, channel_group, campaign or support_type.", parametersJsonSchema: { type: "object", properties: { as_of: date, by: { type: "string", enum: ["owner", "industry", "channel_group", "campaign", "support_type"] } }, required: ["by"] } },
   { name: "get_timeseries", description: "Qualified brands, confirmed partnerships (with goals in force), confirmed cash value and open pipeline at regular snapshots between two dates.", parametersJsonSchema: { type: "object", properties: { start: { type: "string" }, end: { type: "string" }, step_days: { type: "integer" } }, required: ["start", "end"] } },
   { name: "compare_snapshots", description: "Headline metrics at two dates and the change between them. Use for 'what changed' or trend questions.", parametersJsonSchema: { type: "object", properties: { date_a: { type: "string" }, date_b: { type: "string" } }, required: ["date_a", "date_b"] } },
-  { name: "get_cash_summary", description: "Confirmed cash vs invoiced vs collected vs overdue, per deal. The source data has no invoices or receipts; only app-entered or simulated records appear.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
+  { name: "get_cash_summary", description: "Confirmed cash vs invoiced vs collected (before the festival, after it, total; recorded vs simulated) vs overdue, per deal, plus receipts held on deals that are no longer confirmed. The source data has no invoices or receipts; only app-entered or simulated records appear.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_tasks", description: "Tasks in the management tool with owner, due date, status, priority, link and origin.", parametersJsonSchema: { type: "object", properties: { status: { type: "string", enum: ["open", "all", "done"] } } } },
-  { name: "lookup", description: "Find a brand, opportunity or campaign by name or ID and return its full record and history (all versions, interactions summary).", parametersJsonSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+  { name: "get_resources", description: "Acquisition budget (approved, planned, committed, spent, remaining) by line and strategy, and team-hours per week available vs allocated by person and strategy. These are planning inputs entered in the app, not source data.", parametersJsonSchema: { type: "object", properties: {} } },
+  { name: "lookup", description: "Find a brand, opportunity or campaign by name or ID and return its record and history up to the snapshot date (records dated after it are excluded).", parametersJsonSchema: { type: "object", properties: { query: { type: "string" }, as_of: date }, required: ["query"] } },
   { name: "get_data_coverage", description: "What the data can and cannot answer (no cash receipts, no costs, no loss reasons, no package/tier, no causal proof). Call before answering anything that may depend on missing data.", parametersJsonSchema: { type: "object", properties: {} } },
   { name: "calculate", description: "Exact arithmetic. Use for every calculation (sums, ratios, percentages, projections). Supports + - * / ^ ( ) and numbers.", parametersJsonSchema: { type: "object", properties: { expression: { type: "string" } }, required: ["expression"] } },
   { name: "run_sql", description: "Read-only SQL (one SELECT/WITH statement, max 200 rows, 4s timeout) for questions the other tools cannot answer. Prefer the metric tools for standard metrics so definitions stay consistent. Remember as-of rules: filter timestamps with < cf_cutoff('YYYY-MM-DD'::date) and use qual_asof(date)/opps_asof(date) for latest versions.", parametersJsonSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
@@ -71,32 +72,45 @@ async function runSql(query: string) {
   }
 }
 
-async function lookup(query: string) {
+/** Entity detail as of a snapshot: every query is cut off at the end of `asOf` (IST), so nothing
+ *  that happened later (e.g. a withdrawal) can reach the model when viewing an earlier date. */
+async function lookup(query: string, asOf: string) {
   const like = `%${query.trim()}%`;
-  const brands = await sql`SELECT * FROM brands WHERE brand_id ILIKE ${query.trim()} OR brand_name ILIKE ${like} LIMIT 5`;
-  const opps = await sql`SELECT * FROM opportunities WHERE opportunity_id ILIKE ${query.trim()} OR opportunity_name ILIKE ${like} LIMIT 5`;
-  const camps = await sql`SELECT * FROM sponsor_campaigns WHERE sponsor_campaign_id ILIKE ${query.trim()} OR campaign_name ILIKE ${like} LIMIT 5`;
-  const out: Json = { brands: [], opportunities: [], campaigns: camps };
+  const id = query.trim();
+  const brands = await sql`SELECT * FROM brands WHERE created_at < cf_cutoff(${asOf}::date) AND (brand_id ILIKE ${id} OR brand_name ILIKE ${like}) LIMIT 5`;
+  const opps = await sql`SELECT * FROM opportunities WHERE created_at < cf_cutoff(${asOf}::date) AND (opportunity_id ILIKE ${id} OR opportunity_name ILIKE ${like}) LIMIT 5`;
+  const camps = await sql`SELECT * FROM sponsor_campaigns WHERE created_at < cf_cutoff(${asOf}::date) AND (sponsor_campaign_id ILIKE ${id} OR campaign_name ILIKE ${like}) LIMIT 5`;
+  const out: Json = { as_of: asOf, note: "Only records dated on or before as_of are included.", brands: [], opportunities: [], campaigns: camps };
   for (const b of brands) {
     const bid = b.brand_id as string;
     (out.brands as Json[]).push({
       ...b,
-      contacts: await sql`SELECT contact_id, contact_name, job_title FROM contacts WHERE brand_id=${bid}`,
-      qualification_history: await sql`SELECT qualification_status, reason, sponsor_campaign_id, effective_at, source FROM qualification_history WHERE brand_id=${bid} ORDER BY effective_at`,
-      interactions: await sql`SELECT event_type, outcome, sponsor_campaign_id, occurred_at FROM interactions WHERE brand_id=${bid} ORDER BY occurred_at`,
-      opportunities: await sql`SELECT opportunity_id, support_type, sponsor_campaign_id, created_at FROM opportunities WHERE brand_id=${bid}`,
+      contacts: await sql`SELECT contact_id, contact_name, job_title FROM contacts WHERE brand_id=${bid} AND (created_at IS NULL OR created_at < cf_cutoff(${asOf}::date))`,
+      qualification_history: await sql`SELECT qualification_status, reason, sponsor_campaign_id, effective_at, source FROM qualification_history
+        WHERE brand_id=${bid} AND effective_at < cf_cutoff(${asOf}::date) ORDER BY effective_at`,
+      interactions: await sql`SELECT event_type, outcome, sponsor_campaign_id, occurred_at FROM interactions
+        WHERE brand_id=${bid} AND occurred_at < cf_cutoff(${asOf}::date) ORDER BY occurred_at`,
+      opportunities: await sql`SELECT opportunity_id, support_type, sponsor_campaign_id, created_at FROM opportunities
+        WHERE brand_id=${bid} AND created_at < cf_cutoff(${asOf}::date)`,
     });
   }
   for (const o of opps) {
     const oid = o.opportunity_id as string;
     (out.opportunities as Json[]).push({
       ...o,
-      history: await sql`SELECT h.stage, h.proposed_value_inr, h.confirmed_value_inr, t.owner_name, h.effective_at, h.source, h.note FROM opportunity_history h LEFT JOIN team t USING(owner_id) WHERE opportunity_id=${oid} ORDER BY effective_at`,
+      history: await sql`SELECT h.stage, h.proposed_value_inr, h.confirmed_value_inr, t.owner_name, h.effective_at, h.source, h.note
+        FROM opportunity_history h LEFT JOIN team t USING(owner_id)
+        WHERE opportunity_id=${oid} AND h.effective_at < cf_cutoff(${asOf}::date) ORDER BY effective_at`,
+      invoices: await sql`SELECT invoice_id, amount_inr, issued_at, due_at, status, source FROM invoices
+        WHERE opportunity_id=${oid} AND issued_at < cf_cutoff(${asOf}::date)`,
+      payments: await sql`SELECT p.amount_inr, p.received_at, p.source FROM payments p JOIN invoices i USING(invoice_id)
+        WHERE i.opportunity_id=${oid} AND p.received_at < cf_cutoff(${asOf}::date)`,
       tasks: await sql`SELECT task_id, title, status, due_date FROM tasks WHERE related_type='opportunity' AND related_id=${oid}`,
-      activations: await sql`SELECT attendee_campaign_name, activation_note, linked_at FROM activations WHERE opportunity_id=${oid}`,
+      activations: await sql`SELECT attendee_campaign_name, activation_note, linked_at FROM activations
+        WHERE opportunity_id=${oid} AND linked_at < cf_cutoff(${asOf}::date)`,
     });
   }
-  if (!brands.length && !opps.length && !camps.length) return { result: "No brand, opportunity or campaign matches that name or ID." };
+  if (!brands.length && !opps.length && !camps.length) return { as_of: asOf, result: "No brand, opportunity or campaign with that name or ID exists as of this date." };
   return out;
 }
 
@@ -158,8 +172,9 @@ async function executeToolRaw(name: string, args: Json, ctx: { asOf: string; pro
         WHERE ${st} = 'all' OR (${st} = 'open' AND t.status IN ('todo','in_progress')) OR (${st} = 'done' AND t.status = 'done') ORDER BY t.due_date NULLS LAST`;
       return { count: rows.length, tasks: rows, overdue_relative_to: d };
     }
-    case "lookup": return lookup(String(args.query ?? ""));
+    case "lookup": return lookup(String(args.query ?? ""), d);
     case "get_data_coverage": return readFn("data_coverage");
+    case "get_resources": return readFn("resource_summary");
     case "calculate": {
       try { return { expression: args.expression, result: evaluate(String(args.expression)) }; }
       catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }

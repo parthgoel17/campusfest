@@ -31,14 +31,6 @@ CONFIG = [
     ("invoice_within_days", 1, "Policy: invoice confirmed cash deals within 1 business day"),
     ("acquisition_budget_inr", 100000, "Planned acquisition budget (assumption, not source data)"),
 ]
-BUDGET = [  # category, strategy, planned, note
-    ("Referral commission reserve", "S3 Warm referral expansion", 25000, "5% of attributable cash collected, external partners only; pilot"),
-    ("Alumni and partner networking", "S3 Warm referral expansion", 20000, None),
-    ("Sponsor meetings and travel", "S1 Qualified-to-proposal conversion", 20000, None),
-    ("Inbound portal and sales collateral", "S4 Inbound engine", 15000, None),
-    ("Prospect research and outreach tools", "Cold outreach pilot (capped)", 10000, None),
-    ("Experimentation and contingency", None, 10000, None),
-]
 
 
 def lit(v):
@@ -78,8 +70,7 @@ def main(src):
         for k, v, n in CONFIG:
             lines.append(f"INSERT INTO app_config VALUES ({lit(k)},{v},{lit(n)});")
         lines.append("INSERT INTO campaign_plan(sponsor_campaign_id) SELECT sponsor_campaign_id FROM sponsor_campaigns;")
-        for cat, strat, planned, note in BUDGET:
-            lines.append(f"INSERT INTO budget_lines(category, strategy, planned_inr, note) VALUES ({lit(cat)},{lit(strat)},{planned},{lit(note)});")
+        lines.append("SELECT seed_plan_defaults();  -- strategies, budget lines, team-hours (planning assumptions)")
         lines.append("COMMIT;")
     out.write_text("\n".join(lines) + "\n")
     print(f"Wrote {out} ({len(lines)} lines)")

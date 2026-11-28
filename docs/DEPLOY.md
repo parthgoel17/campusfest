@@ -7,7 +7,7 @@ About 20 minutes. You need GitHub, Supabase, Vercel and Google AI Studio account
 1. Create a project at supabase.com. Region: **Mumbai (ap-south-1)**. Save the database password.
 2. Open **SQL Editor → New query**, paste the whole of `db/supabase_setup.sql`, and click **Run**. It creates the tables, the metric functions and the write functions, and loads the source data (about 2,000 rows). It is safe to run again: it resets the app's tables to the source data.
 3. Check it worked: run `select kpis('2025-04-20');` — you should see `"confirmed_cash_value_inr": 2000000` and `"qualified_brands": 60`.
-4. Copy the connection string: **Project settings → Database → Connection string → Transaction pooler** (port **6543**). Replace `[YOUR-PASSWORD]`. If the password has special characters, URL-encode them.
+4. Copy the connection string: click **Connect** (top bar) → **Session pooler** (port **5432**). Replace `[YOUR-PASSWORD]`; URL-encode special characters (`@` → `%40`). Do not use the transaction pooler (port 6543): with this app's database driver, parameterised queries hang or fail there.
 
 Row Level Security is enabled on every table with no policies, so Supabase's public REST API cannot read or write the data. The app connects server-side with the database role, which is not affected.
 
@@ -20,12 +20,14 @@ Create an API key at aistudio.google.com/apikey. The copilot tries `gemini-3.6-f
 1. Push the `campusfest` folder to a GitHub repository.
 2. In Vercel, **Add New → Project**, import the repository, and set **Root Directory** to `web`.
 3. Environment variables (see `web/.env.example`):
-   - `DATABASE_URL` = the transaction-pooler string from step 1
+   - `DATABASE_URL` = the session-pooler string from step 1
    - `GEMINI_API_KEY` = your key
    - `APP_PASSCODE` = optional; leave empty for open access during review
 4. Deploy. Functions run in Mumbai (`web/vercel.json`), next to the database.
 
 ## 4. Smoke test
+
+- Open `/api/health`: every check should pass, including the two parameterised-query checks, and `tz` should be `Asia/Kolkata`.
 
 - Overview loads with 60 qualified brands, 24 confirmed partnerships and ₹20L confirmed cash at the latest date.
 - Set the date to 14 Mar 2025: 15 overdue qualified brands and 13 stalled deals appear under Needs attention.

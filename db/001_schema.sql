@@ -135,7 +135,7 @@ CREATE TABLE tasks (
   status text NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','cancelled')),
   related_type text CHECK (related_type IN ('brand','opportunity','campaign','strategy','invoice')),
   related_id text,
-  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','copilot','alert')),
+  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','copilot','alert','example')),
   evidence text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz

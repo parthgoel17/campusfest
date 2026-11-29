@@ -20,12 +20,13 @@ function OwnerSelect({ team, value, name = "owner_id", allowEmpty = false }: { t
   );
 }
 
-export function StageDialog({ opp, asOf }: {
+export function StageDialog({ opp, asOf, trigger = "Update", triggerClass = "btn py-1" }: {
+  trigger?: string; triggerClass?: string;
   opp: { opportunity_id: string; opportunity_name: string; stage: string; proposed_value_inr: number }; asOf: string;
 }) {
   const [stage, setStageV] = useState(opp.stage);
   return (
-    <ActionDialog trigger="Update" triggerClass="btn py-1" title={`Update ${opp.opportunity_name}`} submitLabel="Save update" action={setStage}>
+    <ActionDialog trigger={trigger} triggerClass={triggerClass} title={`Update ${opp.opportunity_name}`} submitLabel="Save update" action={setStage}>
       <input type="hidden" name="opportunity_id" value={opp.opportunity_id} />
       <p className="text-sm text-muted">Saved as a new version of the deal&apos;s history, effective on the date below. Earlier snapshots are unchanged.</p>
       <Field label="Stage">
@@ -78,7 +79,7 @@ export function CreateOppDialog({ brand, campaigns, team, asOf }: {
   brand: { brand_id: string; brand_name: string; sponsor_campaign_id: string }; campaigns: CampaignOpt[]; team: TeamMember[]; asOf: string;
 }) {
   return (
-    <ActionDialog trigger="Open deal" triggerClass="btn btn-primary py-1" title={`Open a deal with ${brand.brand_name}`} submitLabel="Open deal" action={createOpportunity}>
+    <ActionDialog trigger="Open deal" triggerClass="btn py-1" title={`Open a deal with ${brand.brand_name}`} submitLabel="Open deal" action={createOpportunity}>
       <input type="hidden" name="brand_id" value={brand.brand_id} />
       <div className="grid grid-cols-2 gap-3">
         <Field label="Proposed value (₹)"><input name="proposed_value" type="number" min={1} defaultValue={90000} className="input" required /></Field>
@@ -167,12 +168,13 @@ export function PromiseDialog({ inv }: { inv: { invoice_id: number; label: strin
   );
 }
 
-export function TierDialog({ opp, tiers, current, inferred }: {
+export function TierDialog({ opp, tiers, current, inferred, trigger = "Package", triggerClass = "btn py-1" }: {
+  trigger?: string; triggerClass?: string;
   opp: { opportunity_id: string; opportunity_name: string }; tiers: { tier_id: string; label: string; price_inr: number }[];
   current: string | null; inferred: boolean;
 }) {
   return (
-    <ActionDialog trigger="Package" triggerClass="btn py-1" title={`Package for ${opp.opportunity_name}`} submitLabel="Save package" action={setTier}>
+    <ActionDialog trigger={trigger} triggerClass={triggerClass} title={`Package for ${opp.opportunity_name}`} submitLabel="Save package" action={setTier}>
       <input type="hidden" name="opportunity_id" value={opp.opportunity_id} />
       <p className="text-sm text-muted">The package this deal is being sold against. It feeds the package fill panel. Left on automatic, the deal counts against the most expensive package its value covers.</p>
       <Field label="Package">

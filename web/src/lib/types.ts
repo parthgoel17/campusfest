@@ -47,7 +47,7 @@ export type Unworked = {
 export type Task = {
   task_id: number; title: string; description: string | null; owner_id: string | null; owner_name?: string | null;
   due_date: string | null; priority: "high" | "medium" | "low"; status: "todo" | "in_progress" | "done" | "cancelled";
-  related_type: string | null; related_id: string | null; origin: "manual" | "copilot" | "alert"; evidence: string | null;
+  related_type: string | null; related_id: string | null; origin: "manual" | "copilot" | "alert" | "example"; evidence: string | null;
   created_at: string; updated_at: string; completed_at: string | null;
 };
 

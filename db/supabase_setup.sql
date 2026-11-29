@@ -139,7 +139,7 @@ CREATE TABLE tasks (
   status text NOT NULL DEFAULT 'todo' CHECK (status IN ('todo','in_progress','done','cancelled')),
   related_type text CHECK (related_type IN ('brand','opportunity','campaign','strategy','invoice')),
   related_id text,
-  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','copilot','alert')),
+  origin text NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual','copilot','alert','example')),
   evidence text,
   created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
   completed_at timestamptz
@@ -1161,6 +1161,18 @@ END $$;
 -- Planning defaults (assumptions, not source data). Called by the seed and by reset.
 CREATE OR REPLACE FUNCTION seed_plan_defaults() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
+  -- Example tasks (labelled as examples) so the task list shows how work is tracked on first visit. Reset restores them.
+  IF NOT EXISTS (SELECT 1 FROM tasks WHERE origin = 'example') THEN
+    INSERT INTO tasks(title, description, owner_id, due_date, priority, status, related_type, related_id, origin, evidence) VALUES
+      ('Open a deal with Pebble Learning', 'Warm brand from Creator Network Referrals, qualified on 23 Jan and still without a deal. Book a meeting and send the proposal.',
+       'T05', '2025-03-17', 'high', 'todo', 'brand', 'A161', 'example', 'Every won warm brand in 2025 got a deal within 4 days of qualifying.'),
+      ('Invoice Beardo for the confirmed partnership', 'Confirmed cash deal with no invoice. Invoice in full with a promised pay date.',
+       'T02', '2025-03-15', 'high', 'in_progress', 'opportunity', 'O001', 'example', 'Confirmed value only becomes cash before the festival once it is invoiced and paid.'),
+      ('Agree a close date with Evergreen Pantry', 'In negotiation. Confirm the package and a signing date before the deadline 10 days out.',
+       'T01', '2025-03-20', 'medium', 'todo', 'opportunity', 'O048', 'example', 'Deals sign about 10 days after the proposal on average.'),
+      ('Ask three past sponsors for introductions', 'S3 referral engine: ask Beardo, Aster Living and one partner for two introductions each.',
+       'T03', '2025-03-21', 'medium', 'todo', 'strategy', 'S3', 'example', '88% of 2025 introductions reached a meeting.');
+  END IF;
   -- Planned festival's 34 packages (list value Rs 30.5L). Premium prices are an optional, untested experiment.
   INSERT INTO packages(tier_id, label, capacity, price_inr, premium_price_inr, sort_order) VALUES
     ('title','Title',1,200000,250000,1), ('associate','Associate',1,150000,175000,2),

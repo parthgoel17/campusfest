@@ -9,8 +9,8 @@ export default async function PlanPage() {
   return (
     <>
       <PageHeader
-        title="Plan"
-        intro="Forecast of sponsorship cash received before the festival under business as usual, the base plan and the stretch plan. Calibrated live from the data; every assumption below can be changed."
+        title="Forecast and bets"
+        intro="How much sponsorship cash next year's festival can bank before opening day, what drives it, and which bets to make. Built from the 2025 data; try your own assumptions below."
       />
       <PlanView initial={JSON.parse(JSON.stringify(initial))} />
     </>

@@ -8,6 +8,24 @@ import { team as getTeam } from "@/lib/db";
 
 type FollowUp = { sponsor_campaign_id: string; attempt_no: number; attempts: number; reply_rate: number; positive_rate: number; meeting_rate: number };
 
+const VERDICT = {
+  scale: { label: "Scale", cls: "bg-teal-soft text-teal" },
+  stop: { label: "Stop or fix", cls: "bg-brick-soft text-brick" },
+  early: { label: "Too early", cls: "bg-surface text-muted" },
+  watch: { label: "Watch", cls: "bg-surface text-ink" },
+  idle: { label: "No activity", cls: "bg-surface text-muted" },
+} as const;
+
+/** What the evidence suggests, in a chip and a few words; the full reasoning sits behind "Why". The decision stays with the team. */
+function verdict(c: Campaign): { v: keyof typeof VERDICT; short: string } {
+  const closed = c.confirmed + c.lost_or_withdrawn;
+  if (c.outreach_attempts === 0) return { v: "idle", short: "Nothing sent yet" };
+  if (c.confirmed_cash === 0 && c.opportunities >= 3) return { v: "stop", short: `${c.opportunities} deals, no cash won` };
+  if (closed >= 3 && c.win_rate_closed !== null && c.win_rate_closed >= 0.8) return { v: "scale", short: `Won ${c.confirmed} of ${closed} closed deals` };
+  if (closed < 3 && c.open_opportunities > 0) return { v: "early", short: closed === 0 ? "No deals closed yet" : `Only ${closed} ${closed === 1 ? "deal" : "deals"} closed so far` };
+  return { v: "watch", short: `${c.confirmed} of ${c.opportunities} deals won` };
+}
+
 /** Evidence statement only; the decision stays with the team. */
 function evidence(c: Campaign): { text: string; tone: "good" | "bad" | "neutral" } {
   if (c.outreach_attempts === 0) return { text: "No activity yet.", tone: "neutral" };
@@ -36,37 +54,41 @@ export default async function Campaigns({ searchParams }: { searchParams: Search
     <>
       <PageHeader
         title="Campaigns"
-        intro="Acquisition results by campaign at this date. Outreach counts use each interaction's campaign; qualified brands use the brand's latest qualification source; deals use the campaign recorded when the deal was opened. Results show association, not proof that a channel caused a deal."
+        intro="How each outreach campaign is doing at this date, and what the evidence suggests. Results show association, not proof that a campaign caused a deal."
         actions={<NewCampaignDialog team={team} asOf={asOf} />}
       />
       <div className="panel mb-5 overflow-x-auto">
         <table className="data">
           <thead>
             <tr>
-              <th>Campaign</th><th className="num">Attempts</th><th className="num">Reply rate</th><th className="num">Qualified</th>
-              <th className="num">Deals</th><th className="num">Confirmed</th><th className="num">Cash confirmed</th><th className="num">Open pipeline</th>
-              <th>What the data says</th><th>Decision</th><th></th>
+              <th>Campaign</th><th className="num">Messages</th><th className="num">Reply rate</th>
+              <th className="num">Deals</th><th className="num">Won</th><th className="num">Cash won</th><th className="num">Still open</th>
+              <th>The data suggests</th><th>Team decision</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((c) => {
               const e = evidence(c);
+              const v = verdict(c);
               return (
                 <tr key={c.sponsor_campaign_id}>
                   <td className="min-w-44"><div className="font-medium">{c.campaign_name}</div><div className="text-xs text-muted">{c.campaign_owner} <ChannelTag group={c.channel_group} /></div></td>
                   <td className="num">{c.outreach_attempts}{c.follow_up_attempts > 0 && <div className="text-xs text-muted">{c.follow_up_attempts} follow-ups</div>}</td>
                   <td className="num">{pct(c.reply_rate)}</td>
-                  <td className="num">{c.qualified_brands}</td>
                   <td className="num">{c.opportunities}</td>
                   <td className="num">{c.confirmed}</td>
                   <td className="num font-semibold">{rupees(c.confirmed_cash_value_inr, { compact: true })}</td>
                   <td className="num">{rupees(c.open_pipeline_value_inr, { compact: true })}</td>
-                  <td className={`max-w-72 text-sm ${e.tone === "bad" ? "text-brick" : e.tone === "good" ? "text-teal" : "text-muted"}`}>{e.text}</td>
-                  <td className="max-w-56 text-sm">
-                    {c.plan_decision ? <><span className="font-semibold capitalize">{c.plan_decision}</span>{c.plan_status !== "active" && <span className="text-muted">, {c.plan_status}</span>}<div className="text-xs text-muted">{c.plan_rationale}</div></> : <span className="text-muted">Not decided</span>}
-                    {c.plan_budget_inr > 0 && <div className="text-xs text-muted">Budget {rupees(c.plan_budget_inr)}</div>}
+                  <td className="max-w-64 text-sm">
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-semibold ${VERDICT[v.v].cls}`}>{VERDICT[v.v].label}</span>
+                    <div className="mt-1">{v.short}</div>
+                    <details className="mt-0.5 text-xs text-muted"><summary className="cursor-pointer">Why</summary>{e.text}</details>
                   </td>
-                  <td><CampaignPlanDialog c={c} /></td>
+                  <td className="max-w-56 text-sm">
+                    {c.plan_decision ? <><span className="font-semibold capitalize">{c.plan_decision}</span>{c.plan_status !== "active" && <span className="text-muted">, {c.plan_status}</span>}<div className="line-clamp-2 text-xs text-muted">{c.plan_rationale}</div></> : <span className="text-muted">Not decided</span>}
+                    {c.plan_budget_inr > 0 && <div className="text-xs text-muted">Budget {rupees(c.plan_budget_inr)}</div>}
+                    <div className="mt-1"><CampaignPlanDialog c={c} /></div>
+                  </td>
                 </tr>
               );
             })}

@@ -51,7 +51,7 @@ export function Stat({ label, value, sub, tone }: { label: string; value: React.
   return (
     <div className="panel px-4 py-3">
       <div className="text-sm text-muted">{label}</div>
-      <div className={`nums mt-0.5 text-2xl font-bold ${color}`}>{value}</div>
+      <div className={`mt-0.5 text-2xl font-bold ${color}`}>{value}</div>
       {sub && <div className="mt-0.5 text-sm text-muted">{sub}</div>}
     </div>
   );

@@ -3,16 +3,22 @@
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 
-const ITEMS = [
-  { href: "/", label: "Overview" },
-  { href: "/plan", label: "Plan" },
-  { href: "/pipeline", label: "Pipeline" },
-  { href: "/brands", label: "Brands to work" },
-  { href: "/campaigns", label: "Campaigns" },
-  { href: "/cash", label: "Cash" },
-  { href: "/tasks", label: "Tasks" },
-  { href: "/resources", label: "Budget & team" },
-  { href: "/data", label: "Data & audit" },
+// Grouped by what the team is doing: running the campaign day to day, checking how it performs, planning ahead.
+const GROUPS = [
+  { label: "Run", items: [
+    { href: "/", label: "Today" },
+    { href: "/brands", label: "Brands to work" },
+    { href: "/pipeline", label: "Deals" },
+    { href: "/tasks", label: "Tasks" },
+  ] },
+  { label: "Measure", items: [
+    { href: "/campaigns", label: "Campaigns" },
+    { href: "/cash", label: "Cash" },
+  ] },
+  { label: "Plan", items: [
+    { href: "/plan", label: "Forecast and bets" },
+    { href: "/resources", label: "Budget and team" },
+  ] },
 ];
 
 export function Nav() {
@@ -20,26 +26,32 @@ export function Nav() {
   const sp = useSearchParams();
   const asOf = sp.get("asOf");
   const q = asOf ? `?asOf=${asOf}` : "";
+  const link = (href: string, label: string, small = false) => {
+    const active = href === "/" ? path === "/" : path.startsWith(href);
+    return (
+      <Link
+        key={href}
+        href={`${href}${q}`}
+        // No prefetch: each prefetch is a server render with database reads, and many at once exhaust the connection pool.
+        prefetch={false}
+        aria-current={active ? "page" : undefined}
+        className={`rounded-md px-3 ${small ? "py-1.5 text-xs" : "py-2 text-sm"} font-medium ${
+          active ? "bg-white/12 text-white" : "text-white/70 hover:bg-white/8 hover:text-white"
+        }`}
+      >
+        {label}
+      </Link>
+    );
+  };
   return (
-    <nav aria-label="Main" className="flex flex-col gap-0.5">
-      {ITEMS.map((it) => {
-        const active = it.href === "/" ? path === "/" : path.startsWith(it.href);
-        return (
-          <Link
-            key={it.href}
-            href={`${it.href}${q}`}
-            // No prefetch: every prefetch is a server render with database reads, and nine of them per page view
-            // exhaust the connection pool.
-            prefetch={false}
-            aria-current={active ? "page" : undefined}
-            className={`rounded-md px-3 py-2 text-sm font-medium ${
-              active ? "bg-white/12 text-white" : "text-white/70 hover:bg-white/8 hover:text-white"
-            }`}
-          >
-            {it.label}
-          </Link>
-        );
-      })}
+    <nav aria-label="Main" className="flex flex-col gap-4">
+      {GROUPS.map((g) => (
+        <div key={g.label} className="flex flex-col gap-0.5">
+          <div className="px-3 pb-1 text-xs font-medium text-white/45">{g.label}</div>
+          {g.items.map((it) => link(it.href, it.label))}
+        </div>
+      ))}
+      <div className="flex flex-col gap-0.5 border-t border-white/10 pt-3">{link("/data", "Data and audit trail", true)}</div>
     </nav>
   );
 }

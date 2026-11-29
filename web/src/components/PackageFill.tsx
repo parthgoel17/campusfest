@@ -24,11 +24,23 @@ const EXPECTED = "#9fb2dc";
 
 export function PackageFill({ data }: { data: PackageFillData }) {
   return (
-    <section className="panel mb-5 p-5" aria-labelledby="fill-h">
-      <div className="mb-1 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 id="fill-h">Package fill</h2>
-        <p className="text-sm text-muted">{data.total.confirmed} of {data.total.capacity} packages signed, {data.total.expected.toFixed(1)} expected with the pipeline</p>
-      </div>
+    <details className="panel group mb-5 p-0" aria-labelledby="fill-h">
+      <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-5 py-3 [&::-webkit-details-marker]:hidden">
+        <span>
+          <span id="fill-h" className="font-semibold">Packages: {data.total.confirmed} of {data.total.capacity} signed</span>
+          <span className="text-sm text-muted">
+            {(() => {
+              const sold = data.tiers.filter((t) => t.status === "sold_out").map((t) => t.label);
+              const near = data.tiers.filter((t) => t.status === "over_90").map((t) => t.label);
+              const parts = [sold.length ? `sold out: ${sold.join(", ")}` : "", near.length ? `nearly full: ${near.join(", ")}` : ""].filter(Boolean);
+              return parts.length ? `. ${parts.join("; ")}` : ". No tier is close to full";
+            })()}
+          </span>
+        </span>
+        <span className="text-sm font-medium text-ink-2 underline group-open:hidden">Show package fill</span>
+        <span className="hidden text-sm font-medium text-ink-2 underline group-open:inline">Hide</span>
+      </summary>
+      <div className="border-t border-line px-5 pb-5 pt-3">
       <p className="mb-3 text-sm text-muted">
         Expected fill = signed deals plus each open deal&apos;s chance of closing, over the tier&apos;s capacity. Chances come only from deals already closed by this date.
         {" "}{data.deals_with_tier_inferred} deals use a package inferred from their value; {data.deals_with_tier_set} have one set by hand.
@@ -71,6 +83,7 @@ export function PackageFill({ data }: { data: PackageFillData }) {
         {data.deals_below_cheapest_package > 0 && `${data.deals_below_cheapest_package} cash deals are below the cheapest package or have no value yet and are not counted. `}
         {data.confirmed_in_kind} in-kind partnerships signed; by policy in-kind takes no package except up to 2 unsold stalls. Expected fill is a forecast, not a reservation.
       </p>
-    </section>
+      </div>
+    </details>
   );
 }

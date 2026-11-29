@@ -6,6 +6,7 @@ import type { PipelineRow } from "@/lib/types";
 import { AlertChip, ChannelTag, PageHeader, SourceTag, StagePill } from "@/components/bits";
 import { StageDialog, TaskDialog, TierDialog } from "@/components/forms";
 import { PackageFill, type PackageFillData } from "@/components/PackageFill";
+import { RowMenu, MENU_ITEM } from "@/components/RowMenu";
 
 const ORDER = { stalled: 0, at_risk: 1, on_track: 2, closed: 3 } as const;
 
@@ -37,8 +38,8 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
   return (
     <>
       <PageHeader
-        title="Pipeline"
-        intro="Every deal at this date with an alert state. At risk means longer in a stage than any won deal took. Stalled means the brand went dormant or unqualified, nothing moved for 14 days, or there is not enough time left to close."
+        title="Deals"
+        intro="Every sponsorship deal at this date. At risk: in a stage longer than any won deal took. Stalled: no movement for 14 days, the brand went quiet, or too little time is left to close."
       />
       <PackageFill data={fill} />
       <div className="mb-4 flex flex-wrap items-center gap-2">
@@ -81,12 +82,12 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
                 </td>
                 <td className="text-sm">{r.open_tasks > 0 ? <>{r.open_tasks} open task{r.open_tasks > 1 ? "s" : ""}<div className="text-xs text-muted">next due {day(r.next_task_due, true)}</div></> : r.alert === "closed" ? "" : <span className="text-brick">None set</span>}</td>
                 <td className="whitespace-nowrap">
-                  <div className="flex gap-1">
-                    <StageDialog opp={r} asOf={asOf} />
+                  <RowMenu>
+                    <StageDialog opp={r} asOf={asOf} trigger="Change stage or value" triggerClass={MENU_ITEM} />
+                    <TaskDialog team={team} asOf={asOf} trigger="Add a task" triggerClass={MENU_ITEM} defaults={{ title: `Next step with ${r.brand_name}`, related_type: "opportunity", related_id: r.opportunity_id, owner_id: r.owner_id }} />
                     {r.support_type === "cash" && r.alert !== "closed" || r.stage === "partner_confirmed" && r.support_type === "cash"
-                      ? <TierDialog opp={r} tiers={fill.tiers} current={tierOf.get(r.opportunity_id)?.tier ?? null} inferred={!tierOf.get(r.opportunity_id)?.tier_set} /> : null}
-                    <TaskDialog team={team} asOf={asOf} defaults={{ title: `Next step with ${r.brand_name}`, related_type: "opportunity", related_id: r.opportunity_id, owner_id: r.owner_id }} />
-                  </div>
+                      ? <TierDialog opp={r} tiers={fill.tiers} current={tierOf.get(r.opportunity_id)?.tier ?? null} inferred={!tierOf.get(r.opportunity_id)?.tier_set} trigger="Set package" triggerClass={MENU_ITEM} /> : null}
+                  </RowMenu>
                 </td>
               </tr>
             ))}

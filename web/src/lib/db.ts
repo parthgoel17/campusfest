@@ -69,8 +69,15 @@ export async function eventInfo(): Promise<EventInfo> {
   return ev;
 }
 
+/** Where the app opens: mid-campaign (14 Mar 2025, 29 days before the festival), when there are live deals and decisions.
+ *  Override with DEFAULT_AS_OF; always clamped to the dates the records cover. */
+export const DEFAULT_REPLAY_DATE = "2025-03-14";
 export async function defaultAsOf(): Promise<string> {
-  return (await eventInfo()).history_end;
+  const ev = await eventInfo();
+  const want = process.env.DEFAULT_AS_OF || DEFAULT_REPLAY_DATE;
+  if (want < ev.history_start) return ev.history_start;
+  if (want > ev.history_end) return ev.history_end;
+  return want;
 }
 
 export async function team() {

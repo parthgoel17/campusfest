@@ -49,7 +49,8 @@ table.data th { text-align: left; font-weight: 600; color: var(--color-muted); p
 table.data td { padding: 0.55rem 0.75rem; border-bottom: 1px solid #edf0f5; vertical-align: top; }
 table.data tr:last-child td { border-bottom: 0; }
 table.data td.num, table.data th.num { text-align: right; }
-table.data td.num { font-variant-numeric: tabular-nums lining-nums; }
+/* Proportional numerals: this typeface's tabular commas and spaces are very wide. Right alignment keeps columns readable. */
+table.data td.num { font-variant-numeric: lining-nums; }
 
 .btn { display: inline-flex; align-items: center; gap: 0.35rem; border-radius: 7px; padding: 0.4rem 0.8rem; font-size: 0.85rem; font-weight: 600; border: 1px solid var(--color-line); background: #fff; color: var(--color-text); cursor: pointer; }
 .btn:hover { border-color: var(--color-ink-2); }
@@ -70,4 +71,4 @@ table.data td.num { font-variant-numeric: tabular-nums lining-nums; }
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
-.nums { font-variant-numeric: tabular-nums lining-nums; }
+.nums { font-variant-numeric: lining-nums; }

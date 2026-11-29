@@ -6,7 +6,7 @@ import type { Task } from "@/lib/types";
 import { PageHeader } from "@/components/bits";
 import { TaskDialog, TaskStatus } from "@/components/forms";
 
-const ORIGIN = { copilot: "From copilot", alert: "From alert", manual: "Manual" } as const;
+const ORIGIN = { copilot: "From copilot", alert: "From alert", manual: "Added by hand", example: "Example" } as const;
 
 export default async function Tasks({ searchParams }: { searchParams: SearchParams }) {
   const sp = await searchParams;
@@ -42,7 +42,7 @@ export default async function Tasks({ searchParams }: { searchParams: SearchPara
                     {t.description && <div className="text-sm text-muted">{t.description}</div>}
                     {t.evidence && <div className="mt-1 text-xs text-muted">Evidence: {t.evidence}</div>}
                   </td>
-                  <td className="text-sm">{t.related_type ? `${t.related_type} ${t.related_id}` : "—"}</td>
+                  <td className="text-sm">{t.related_type ? `${({ opportunity: "Deal", brand: "Brand", campaign: "Campaign", strategy: "Strategy", invoice: "Invoice" } as Record<string, string>)[t.related_type] ?? t.related_type} ${t.related_id}` : "—"}</td>
                   <td>{t.owner_name ?? <span className="text-muted">Unassigned</span>}</td>
                   <td className={overdue ? "font-semibold text-brick" : ""}>{day(t.due_date, true)}{overdue && <div className="text-xs">Overdue</div>}</td>
                   <td className="capitalize">{t.priority}</td>

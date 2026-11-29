@@ -5,7 +5,7 @@ import type { Workload } from "@/lib/forecast/engine";
 
 // Validated categorical palette (lightness, chroma, colour-blind separation, contrast all pass).
 const SERIES = [
-  { key: "sales", name: "Worked opportunities", color: "#3b5bab" },
+  { key: "sales", name: "Working deals", color: "#3b5bab" },
   { key: "programme", name: "Strategy programmes", color: "#1f8a70" },
   { key: "prospecting", name: "Prospecting and screening", color: "#7d5bb5" },
   { key: "collections", name: "Invoicing and collection", color: "#c9852a" },

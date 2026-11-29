@@ -6,10 +6,11 @@ import type { Effort, ForecastOutput, Levers, Uncertainty, RankingRow, ScenarioS
 import { FACTOR_NAMES } from "@/lib/forecast/engine";
 import { rupees } from "@/lib/format";
 import { WorkloadChart } from "./WorkloadChart";
+import { PlanSummary } from "./PlanSummary";
 
 import { LEVER_RULES } from "@/lib/forecast/validate";
 
-type Full = ForecastOutput & {
+export type Full = ForecastOutput & {
   params: { base: Levers; stretch: Levers; uncertainty: Omit<Uncertainty, "median_delay_days">; effort: Effort; include_app_edits: boolean };
   settings: { source: "saved" | "defaults"; saved_at: string | null; saved_by: string | null };
 };
@@ -142,6 +143,7 @@ export function PlanView({ initial }: { initial: Full }) {
   const [worldId, setWorldId] = useState("moderate");
   const [which, setWhich] = useState<"base" | "stretch">("base");
   const [loadPlan, setLoadPlan] = useState<PlanKey>("base");
+  const [view, setView] = useState<"summary" | "details">("summary");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -163,7 +165,7 @@ export function PlanView({ initial }: { initial: Full }) {
   const tab = (active: boolean) => `rounded-full border px-3 py-1 text-sm ${active ? "border-ink bg-ink text-white" : "border-line bg-white"}`;
   const medianDiff = (k: "base" | "stretch") => w[k].cash_before_festival.p50 - w.bau.cash_before_festival.p50;
 
-  return (
+  const details = (
     <div className="flex flex-col gap-5">
       <p className="text-sm text-muted" data-testid="settings-source">
         {data.settings.source === "saved"
@@ -410,6 +412,24 @@ export function PlanView({ initial }: { initial: Full }) {
           </div>
         </div>
       </section>
+    </div>
+  );
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center gap-2 border-b border-line" role="tablist" aria-label="Plan views">
+        {([["summary", "Summary"], ["details", "Model details"]] as const).map(([id, label]) => (
+          <button key={id} type="button" role="tab" aria-selected={view === id} onClick={() => setView(id)}
+            className={`-mb-px border-b-2 px-3 py-2 text-sm font-semibold ${view === id ? "border-ink text-ink" : "border-transparent text-muted hover:text-ink"}`}>
+            {label}
+          </button>
+        ))}
+        <span className="ml-auto pb-1 text-sm text-muted">{data.settings.source === "saved" ? "Using your saved settings" : "Using the default settings"}</span>
+      </div>
+      {view === "summary" ? (
+        <PlanSummary data={data} base={base} setBase={setBase} stretch={stretch} setStretch={setStretch} unc={unc} setUnc={setUnc}
+          eff={eff} setEff={setEff} busy={busy} err={err} problems={problems} onSave={saveAndRun} onReset={() => run({ reset: true })} onDetails={() => setView("details")} />
+      ) : details}
     </div>
   );
 }

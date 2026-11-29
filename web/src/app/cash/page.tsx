@@ -3,6 +3,7 @@ import { resolveAsOf, type SearchParams } from "@/lib/asof";
 import { day, rupees } from "@/lib/format";
 import type { CashSummary } from "@/lib/types";
 import { PageHeader, Stat } from "@/components/bits";
+import { AskLink } from "@/components/AskLink";
 import { InvoiceDialog, PaymentDialog, PromiseDialog, VoidInvoiceButton } from "@/components/forms";
 
 type Inv = { invoice_id: number; opportunity_id: string; opportunity_name: string; amount_inr: number; issued_at: string; due_at: string; terms: string | null; source: string; status: string; paid: number; payments: number; promised: string | null };
@@ -25,32 +26,48 @@ export default async function Cash({ searchParams }: { searchParams: SearchParam
   return (
     <>
       <PageHeader title="Cash"
-        intro="The objective is cash received before the festival opens on 12 April. Confirmed value is a promise; only receipts dated before the festival count toward the goal." />
+        intro="The goal is cash received before the festival opens on 12 April. A confirmed deal is a promise; only payments dated before the festival count." />
 
-      <section aria-labelledby="four-h" className="mb-5">
-        <h2 id="four-h" className="sr-only">Four kinds of cash figure</h2>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Stat label="Confirmed cash value" value={rupees(cash.confirmed_cash_value_inr, { compact: true })}
-            sub={`${cash.confirmed_cash_deals} deals, from the source data`} tone="money" />
-          <Stat label="Historical receipts" value="Unknown" sub="Not in the source data" />
-          <Stat label="Recorded before the festival" value={rupees(cash.collected_before_festival_recorded_inr, { compact: true })}
-            sub="Receipts entered in this app" tone={cash.collected_before_festival_recorded_inr > 0 ? "good" : undefined} />
-          <Stat label="Simulated before the festival" value={anySim ? rupees(cash.collected_before_festival_simulated_inr, { compact: true }) : "None"}
-            sub="Demo ledger, not real money" />
+      <section className="panel mb-5 px-5 py-4" aria-labelledby="flow-h">
+        <h2 id="flow-h" className="sr-only">From confirmed to collected</h2>
+        <div className="flex flex-wrap items-end gap-x-8 gap-y-3">
+          {[
+            { v: cash.confirmed_cash_value_inr, l: `confirmed, ${cash.confirmed_cash_deals} deals` },
+            { v: cash.invoiced_inr, l: "invoiced" },
+            { v: cash.collected_before_festival_recorded_inr, l: "collected before the festival", strong: true },
+          ].map((x, i) => (
+            <div key={x.l} className="flex items-end gap-8">
+              {i > 0 && <span aria-hidden className="pb-6 text-muted">→</span>}
+              <div><div className={`text-3xl font-bold ${x.strong && x.v > 0 ? "text-teal" : ""}`}>{rupees(x.v, { compact: true })}</div><div className="text-sm text-muted">{x.l}</div></div>
+            </div>
+          ))}
+          <dl className="ml-auto grid grid-cols-[auto_auto] gap-x-4 gap-y-0.5 text-sm">
+            <dt className="text-muted">Outstanding</dt><dd className="text-right">{rupees(cash.outstanding_inr, { compact: true })}</dd>
+            <dt className="text-muted">Overdue</dt><dd className={`text-right ${cash.overdue_inr > 0 ? "font-semibold text-brick" : ""}`}>{rupees(cash.overdue_inr, { compact: true })}</dd>
+            <dt className="text-muted">Arrived after the festival</dt><dd className="text-right">{rupees(cash.collected_after_festival_inr, { compact: true })}</dd>
+          </dl>
         </div>
-        <p className="mt-2 text-sm text-muted">
-          These are four different measurements and are never added together. The projected pre-festival figure is on the Plan page.
-        </p>
+        <details className="mt-3 text-sm text-muted">
+          <summary className="cursor-pointer">Why collected starts at zero, and what the figures mean</summary>
+          <p className="mt-1">
+            The 2025 records hold confirmed deals but no payments, so nothing counts as collected until payments are recorded here.
+            Recorded payments are kept apart from simulated demo payments ({anySim ? rupees(cash.collected_before_festival_simulated_inr, { compact: true }) : "none"} so far), and neither is ever added to confirmed value.
+            The forecast for next year is on Forecast and bets.
+          </p>
+        </details>
       </section>
 
-      <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <Stat label="Not yet invoiced" value={rupees(cash.uninvoiced_confirmed_inr, { compact: true })} sub={`${cash.deals_without_invoice} deals with no invoice`} tone={cash.uninvoiced_confirmed_inr > 0 ? "bad" : undefined} />
-        <Stat label="Invoiced" value={rupees(cash.invoiced_inr, { compact: true })} />
-        <Stat label="Outstanding" value={rupees(cash.outstanding_inr, { compact: true })} />
-        <Stat label="Overdue" value={rupees(cash.overdue_inr, { compact: true })} tone={cash.overdue_inr > 0 ? "bad" : undefined} />
-        <Stat label="Received after the festival" value={rupees(cash.collected_after_festival_inr, { compact: true })} sub="Counts in total cash, not the goal" />
-      </div>
+      {cash.deals_without_invoice > 0 && (
+        <div className="mb-5 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-brick/30 bg-brick-soft/60 px-4 py-3">
+          <p className="flex-1"><b>{cash.deals_without_invoice} confirmed {cash.deals_without_invoice === 1 ? "deal has" : "deals have"} no invoice ({rupees(cash.uninvoiced_confirmed_inr, { compact: true })}).</b> Nothing can be paid before the festival until it is invoiced.</p>
+          <a href="#deals-h" className="btn py-1">Invoice them below</a>
+          <AskLink q="Which confirmed deals still need an invoice, and which should we invoice first for cash before the festival? Create tasks." />
+        </div>
+      )}
 
+      {cash.collection_timing.invoices === 0 ? (
+        <p className="mb-5 text-sm text-muted">Payment speed (days to invoice, days to pay, missed promises) appears here once invoices exist.</p>
+      ) : (
       <section aria-labelledby="speed-h" className="mb-5">
         <h2 id="speed-h" className="mb-2">How fast sponsors pay</h2>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
@@ -64,9 +81,10 @@ export default async function Cash({ searchParams }: { searchParams: SearchParam
             sub={`${cash.collection_timing.missed_promises} missed so far`} tone={cash.collection_timing.missed_promises > 0 ? "bad" : undefined} />
         </div>
         <p className="mt-2 text-sm text-muted">
-          The plan assumes structured follow-up cuts payment delay from about 30 to 27 days (base). Under 27 days: keep the terms. 27–40: tie logo and stall slots to payment. Over 40: rerun the Plan with no speed-up.
+          The plan assumes structured follow-up cuts payment delay from about 30 to 27 days (base). Under 27 days: keep the terms. 27–40: tie logo and stall slots to payment. Over 40: rerun the forecast with no speed-up.
         </p>
       </section>
+      )}
 
       {cash.receipts_on_unconfirmed_deals.length > 0 && (
         <div role="status" className="mb-5 rounded-[10px] border border-brick/40 bg-brick-soft px-4 py-3 text-sm">
@@ -76,7 +94,7 @@ export default async function Cash({ searchParams }: { searchParams: SearchParam
         </div>
       )}
 
-      <div className="grid gap-5 xl:grid-cols-2">
+      <div className="grid gap-5">
         <section className="panel overflow-x-auto" aria-labelledby="deals-h">
           <h2 id="deals-h" className="px-5 pt-4">Confirmed cash deals</h2>
           <table className="data mt-2">

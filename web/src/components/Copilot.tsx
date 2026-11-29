@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState, useTransition } from "react";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { createTask, setCampaignPlan } from "@/app/actions";
 import { Markdown } from "./Markdown";
 
@@ -11,12 +11,43 @@ type Proposal =
   | { kind: "campaign_decision"; id: string; campaign_id: string; decision: string; status?: string; rationale: string };
 type Msg = { role: "user" | "assistant"; text: string; trace?: TraceItem[]; proposals?: Proposal[]; asOf?: string; error?: boolean };
 
-const STARTERS = [
-  "Where is our sponsorship funnel leaking, and what should we do this week?",
-  "Which campaigns should we scale, change or stop? Show the evidence.",
-  "How much sponsorship cash have we actually collected?",
-  "Which warm brands are overdue for a proposal? Create tasks for the top ones.",
-];
+// Starter questions tailored to the page being viewed.
+const STARTERS: Record<string, string[]> = {
+  "/": [
+    "What should we do this week to bring in more cash before the festival?",
+    "Which warm brands are waiting for a deal? Create tasks for the top three.",
+    "How are we doing against our targets?",
+    "How much sponsorship cash have we actually collected?",
+  ],
+  "/plan": [
+    "Explain the base plan in plain words: what drives the extra cash?",
+    "What if referrals only grow 10% instead of 30%?",
+    "Can the team handle the stretch plan?",
+    "Which bet would you cut first, and why?",
+  ],
+  "/pipeline": [
+    "Which deals are stalled, and what should we do about each?",
+    "Which packages are close to selling out?",
+    "Where do deals get stuck longest?",
+  ],
+  "/brands": [
+    "Which waiting brands should we work first? Create tasks for them.",
+    "Why do warm brands matter more than cold ones here?",
+  ],
+  "/campaigns": [
+    "Which campaigns should we scale, change or stop? Show the evidence.",
+    "Do follow-up messages work?",
+    "Compare warm introductions with cold email.",
+  ],
+  "/cash": [
+    "How much sponsorship cash have we actually collected?",
+    "Which confirmed deals still need an invoice? Create tasks.",
+    "If sponsors pay in 60 days, how much arrives before the festival?",
+  ],
+  "/tasks": ["Which tasks are overdue, and who owns them?", "What should we add to the task list this week?"],
+  "/resources": ["Are we over budget or over capacity anywhere?", "How should we reallocate team hours?"],
+  "/data": ["What can't the source data tell us?", "What did you clean in the data, and why?"],
+};
 const KEY = "cf-copilot-v1";
 
 function toolLabel(t: TraceItem) {
@@ -71,9 +102,12 @@ function ProposalCard({ p }: { p: Proposal }) {
   );
 }
 
-export function Copilot() {
+export function Copilot({ defaultAsOf }: { defaultAsOf: string }) {
   const sp = useSearchParams();
+  const path = usePathname();
   const asOf = sp.get("asOf");
+  const viewing = asOf ?? defaultAsOf;
+  const starters = STARTERS[Object.keys(STARTERS).find((k) => k !== "/" && path.startsWith(k)) ?? "/"];
   const [open, setOpen] = useState(false);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [history, setHistory] = useState<unknown[]>([]);
@@ -93,6 +127,13 @@ export function Copilot() {
     endRef.current?.scrollIntoView({ block: "end" });
   }, [msgs, history]);
   useEffect(() => { if (open) inputRef.current?.focus(); }, [open]);
+  // Opened from the top bar or an "Ask why" link elsewhere in the app, optionally with a question to send.
+  const sendRef = useRef<(t: string) => void>(() => {});
+  useEffect(() => {
+    const onAsk = (e: Event) => { setOpen(true); const q = (e as CustomEvent<string | null>).detail; if (q) sendRef.current(q); };
+    window.addEventListener("copilot:ask", onAsk);
+    return () => window.removeEventListener("copilot:ask", onAsk);
+  }, []);
 
   async function send(text: string) {
     if (!text.trim() || busy) return;
@@ -112,6 +153,9 @@ export function Copilot() {
     }
   }
 
+  sendRef.current = send;
+  const label = new Date(`${viewing}T00:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+
   return (
     <>
       {!open && (
@@ -124,7 +168,7 @@ export function Copilot() {
           <div className="flex items-center justify-between border-b border-line px-4 py-3">
             <div>
               <div className="font-semibold">Growth copilot</div>
-              <div className="text-xs text-muted">Answers from live campaign data{asOf ? ` as of ${asOf}` : ""}. Actions need your confirmation.</div>
+              <div className="text-xs text-muted">Uses the app&apos;s data as of {label} and the saved plan settings. It creates tasks only when you confirm.</div>
             </div>
             <div className="flex gap-1">
               <button type="button" className="btn btn-ghost py-1 text-sm" onClick={() => { setMsgs([]); setHistory([]); }}>New chat</button>
@@ -134,8 +178,8 @@ export function Copilot() {
           <div className="flex-1 overflow-y-auto px-4 py-3" aria-live="polite">
             {msgs.length === 0 && (
               <div className="flex flex-col gap-2">
-                <p className="text-sm text-muted">Ask about performance, bottlenecks or what to do next. Every number comes from the app&apos;s data at the date you are viewing.</p>
-                {STARTERS.map((s) => (
+                <p className="text-sm text-muted">Ask about performance, bottlenecks or what to do next. It answers from this app&apos;s data, does the arithmetic, and says when the data can&apos;t answer. Try one of these:</p>
+                {starters.map((s) => (
                   <button key={s} type="button" className="rounded-lg border border-line px-3 py-2 text-left text-sm hover:border-ink-2" onClick={() => send(s)}>{s}</button>
                 ))}
               </div>

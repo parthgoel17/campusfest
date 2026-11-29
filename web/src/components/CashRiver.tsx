@@ -10,7 +10,7 @@ export function CashRiver({ k, cash }: { k: Kpis; cash: CashSummary }) {
   const counts = [
     { label: "Brands contacted", n: k.brands_contacted },
     { label: "Qualified brands", n: k.qualified_brands },
-    { label: "Opportunities", n: k.opportunities_created },
+    { label: "Deals opened", n: k.opportunities_created },
     { label: "Reached proposal", n: k.opportunities_reached_proposal },
     { label: "Confirmed deals", n: k.confirmed_partnerships },
   ];

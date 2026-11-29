@@ -233,7 +233,7 @@ export function PlanView({ initial }: { initial: Full }) {
           </div>
         </div>
         <p className="mb-3 text-sm text-muted">
-          Simulated team-hours each week, against the capacity on the <Link href="/resources" className="underline">Budget &amp; team</Link> page.
+          Simulated team-hours each week, against the capacity on the <Link prefetch={false} href="/resources" className="underline">Budget &amp; team</Link> page.
           Deal work uses {eff.hours_per_worked_opportunity}h per worked opportunity, {eff.hours_per_prospect}h per prospect screened and {eff.hours_per_cash_deal_collection}h per invoice chased. These are estimates to validate with the team.
         </p>
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_17rem]">

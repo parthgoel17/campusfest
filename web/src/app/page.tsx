@@ -85,7 +85,7 @@ export default async function Overview({ searchParams }: { searchParams: SearchP
             <ul className="flex flex-col divide-y divide-line">
               {attention.map((a) => (
                 <li key={a.href + a.text} className="py-3 first:pt-0 last:pb-0">
-                  <Link href={a.href} className="group flex gap-3">
+                  <Link prefetch={false} href={a.href} className="group flex gap-3">
                     <span className="min-w-10 text-2xl font-bold text-brick">{a.n}</span>
                     <span>
                       <span className="font-semibold group-hover:underline">{a.text}</span>

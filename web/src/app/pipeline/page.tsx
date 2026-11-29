@@ -43,15 +43,15 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
       <PackageFill data={fill} />
       <div className="mb-4 flex flex-wrap items-center gap-2">
         {[["open", "Open"], ["closed", "Closed"], ["all", "All"]].map(([v, l]) => (
-          <Link key={v} href={link({ view: v, alert: undefined })} className={chip(view === v)}>{l}</Link>
+          <Link prefetch={false} key={v} href={link({ view: v, alert: undefined })} className={chip(view === v)}>{l}</Link>
         ))}
         <span className="mx-2 h-5 w-px bg-line" aria-hidden />
         {[["stalled", "Stalled"], ["at_risk", "At risk"], ["on_track", "On track"]].map(([v, l]) => (
-          <Link key={v} href={link({ alert: alert === v ? undefined : v, view: "open" })} className={chip(alert === v)}>{l} ({count(v)})</Link>
+          <Link prefetch={false} key={v} href={link({ alert: alert === v ? undefined : v, view: "open" })} className={chip(alert === v)}>{l} ({count(v)})</Link>
         ))}
         <span className="mx-2 h-5 w-px bg-line" aria-hidden />
         {[["warm", "Warm"], ["cold", "Cold"]].map(([v, l]) => (
-          <Link key={v} href={link({ channel: channel === v ? undefined : v })} className={chip(channel === v)}>{l}</Link>
+          <Link prefetch={false} key={v} href={link({ channel: channel === v ? undefined : v })} className={chip(channel === v)}>{l}</Link>
         ))}
       </div>
 

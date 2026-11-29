@@ -28,6 +28,9 @@ export function Nav() {
           <Link
             key={it.href}
             href={`${it.href}${q}`}
+            // No prefetch: every prefetch is a server render with database reads, and nine of them per page view
+            // exhaust the connection pool.
+            prefetch={false}
             aria-current={active ? "page" : undefined}
             className={`rounded-md px-3 py-2 text-sm font-medium ${
               active ? "bg-white/12 text-white" : "text-white/70 hover:bg-white/8 hover:text-white"

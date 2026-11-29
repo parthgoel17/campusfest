@@ -9,8 +9,11 @@ export const sql =
   globalForSql.sql ??
   postgres(process.env.DATABASE_URL ?? "postgresql://postgres:postgres@localhost:5432/campusfest", {
     prepare: false,
-    max: 3,
-    idle_timeout: 20,
+    // Supabase's session pooler allows only 15 clients in total. Each Vercel instance gets its own pool, so keep
+    // ONE connection per instance (queries from one request queue on it; they are fast) and release it quickly.
+    max: Number(process.env.DB_POOL_MAX) || (process.env.VERCEL ? 1 : 3),
+    idle_timeout: 5,
+    max_lifetime: 60 * 5,
     connect_timeout: 10,
     // Report times in IST everywhere (jsonb output and Date parsing) and return int8 as numbers.
     connection: { TimeZone: "Asia/Kolkata" },

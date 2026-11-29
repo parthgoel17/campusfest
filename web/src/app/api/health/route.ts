@@ -46,6 +46,10 @@ export async function GET() {
       (SELECT count(*) FROM plan_settings)::int AS saved_plan_settings`);
     return { ...r[0], expected: "20 cash deals, 6 tiers, 34 packages, 60 team-hours" };
   });
+  if (JSON.stringify(out).includes("EMAXCONNSESSION")) {
+    out.hint = "The Supabase session pooler is full (15 clients). Connections free up within minutes once idle instances stop; " +
+      "this build uses one connection per instance. If it persists, raise the pool size in Supabase's connection pooling settings.";
+  }
   const ok = !Object.values(out).some((v) => v && typeof v === "object" && "error" in (v as object));
   return NextResponse.json({ ok, ...out }, { status: ok ? 200 : 500 });
 }

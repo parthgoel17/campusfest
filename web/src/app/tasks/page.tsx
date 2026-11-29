@@ -26,8 +26,8 @@ export default async function Tasks({ searchParams }: { searchParams: SearchPara
       <PageHeader title="Tasks" intro="Action items for the team. Tasks proposed by the copilot are only created after you confirm them, and keep the evidence they were based on."
         actions={<TaskDialog team={team} asOf={asOf} trigger="New task" triggerClass="btn btn-primary" />} />
       <div className="mb-4 flex gap-2">
-        <Link href={`/tasks?asOf=${asOf}&show=open`} className={chip(show === "open")}>Open</Link>
-        <Link href={`/tasks?asOf=${asOf}&show=all`} className={chip(show === "all")}>All</Link>
+        <Link prefetch={false} href={`/tasks?asOf=${asOf}&show=open`} className={chip(show === "open")}>Open</Link>
+        <Link prefetch={false} href={`/tasks?asOf=${asOf}&show=all`} className={chip(show === "all")}>All</Link>
       </div>
       <div className="panel overflow-x-auto">
         <table className="data">

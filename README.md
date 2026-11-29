@@ -14,7 +14,7 @@
 
 ---
 
-## Evaluate it in three minutes
+## Evaluate it in minutes
 
 1. Open the link. The app **replays the real 2025 campaign as of 14 March 2025, 29 days before the festival**, so there are live deals and decisions. The date in the top bar moves you through the campaign; "End of records" shows the final 2025 position.
 2. Follow the **Start here** card on the Today page. It walks one complete loop from insight to action:
@@ -266,7 +266,7 @@ These are on slide 3, and the app tracks them. Thresholds come from the base pla
 | Testing | pytest, Node's test runner, Puppeteer end-to-end |
 | Slides | PowerPoint |
 
-**AI assistance:** I used Claude (Anthropic) as a coding and analysis assistant throughout: data cleaning, SQL, the forecast engine, the UI and tests. I made the product and strategy decisions myself, and reviewed and challenged each modelling choice. Two external reviews fed back into the model and product (for example, the premium-budget check, the in-kind cap, calibration isolation and the minimax ordering). No templates or UI kits were used. Every metric is verified by tests against an independent Python computation.
+**AI assistance:** I used Claude (Anthropic) as a coding and analysis assistant throughout: data cleaning, SQL, the forecast engine, the UI and tests. I made the product and strategy decisions myself, and reviewed and challenged each modelling choice. No templates or UI kits were used. Every metric is verified by tests against an independent Python computation.
 
 ## 10. Setup
 

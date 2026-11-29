@@ -4,9 +4,9 @@
 -- Histories are append-only full-state versions; an edit is a new version, never an UPDATE.
 
 -- Safe to re-run: drops only this app's objects (never the schema itself, which Supabase manages).
-DROP TABLE IF EXISTS activity_log, payments, invoices, budget_lines, team_allocations, strategies, tasks, campaign_plan, app_config, stage_config,
+DROP TABLE IF EXISTS plan_settings, activity_log, payments, invoices, budget_lines, team_allocations, strategies, tasks, campaign_plan, app_config, stage_config,
   data_quality_log, activations, opportunity_history, opportunities, qualification_history, interactions, contacts,
-  brands, sponsor_campaigns, targets, team, event CASCADE;
+  brands, sponsor_campaigns, targets, team, packages, event CASCADE;
 DROP SEQUENCE IF EXISTS app_id_seq;
 
 -- Report times in IST. Set at database level because connection poolers ignore per-connection settings.
@@ -68,13 +68,23 @@ CREATE TABLE qualification_history (
   source text NOT NULL DEFAULT 'historical'
 );
 
+-- Sponsorship packages for the planned festival (one source for the app, the forecast and the copilot).
+CREATE TABLE packages (
+  tier_id text PRIMARY KEY, label text NOT NULL, capacity int NOT NULL CHECK (capacity >= 0),
+  price_inr bigint NOT NULL CHECK (price_inr > 0), premium_price_inr bigint CHECK (premium_price_inr IS NULL OR premium_price_inr > 0),
+  sort_order int NOT NULL
+);
+
 CREATE TABLE opportunities (
   opportunity_id text PRIMARY KEY, opportunity_name text, brand_id text NOT NULL REFERENCES brands(brand_id),
   primary_contact_id text REFERENCES contacts(contact_id),
   sponsor_campaign_id text REFERENCES sponsor_campaigns(sponsor_campaign_id),
   support_type text NOT NULL CHECK (support_type IN ('cash','in_kind')),
   created_at timestamptz NOT NULL,
-  source text NOT NULL DEFAULT 'historical'
+  source text NOT NULL DEFAULT 'historical',
+  -- Package the deal is being sold against. Optional; when blank the app infers it from the deal's value.
+  -- A current attribute, not versioned: it describes the plan for the deal, not its history.
+  proposed_tier text REFERENCES packages(tier_id)
 );
 
 CREATE TABLE opportunity_history (
@@ -163,7 +173,9 @@ CREATE TABLE invoices (
   amount_inr bigint NOT NULL CHECK (amount_inr > 0),
   issued_at timestamptz NOT NULL, due_at timestamptz NOT NULL,
   terms text, status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','paid','void')),
-  source text NOT NULL DEFAULT 'app' CHECK (source IN ('app','simulated'))
+  source text NOT NULL DEFAULT 'app' CHECK (source IN ('app','simulated')),
+  -- Pay date the sponsor committed to (S2: structured collection). Optional.
+  promised_pay_date date
 );
 CREATE TABLE payments (
   payment_id bigserial PRIMARY KEY,
@@ -171,6 +183,13 @@ CREATE TABLE payments (
   amount_inr bigint NOT NULL CHECK (amount_inr > 0),
   received_at timestamptz NOT NULL,
   source text NOT NULL DEFAULT 'app' CHECK (source IN ('app','simulated'))
+);
+
+-- Forecast settings saved from the Plan page; the copilot uses the same settings. One row.
+CREATE TABLE plan_settings (
+  id int PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  params jsonb NOT NULL CHECK (jsonb_typeof(params) = 'object'),
+  updated_at timestamptz NOT NULL DEFAULT now(), updated_by text
 );
 
 CREATE TABLE activity_log (

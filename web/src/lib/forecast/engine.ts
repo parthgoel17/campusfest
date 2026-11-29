@@ -87,7 +87,14 @@ export type Uncertainty = {
   rejection_bias: "random" | "slow_payers" | "high_value";
   /** Probability a confirmed deal later withdraws (forward-looking; 0 reproduces 2025 warm deals). */
   withdrawal_rate: number;
+  /** Forward-looking signing deadline: deals must be confirmed at least this many days before the festival.
+   *  An assumption (delivery lead time), not data; the 2025 reproduction uses 2025's own last confirmation. */
+  signing_deadline_days: number;
 };
+
+/** In-kind policy: cash packages are allocated first; in-kind deals are accepted only on otherwise unsold stalls, at most this many. */
+export const MAX_INKIND = 2;
+export const INKIND_TIER = "stall";
 
 export type ValueMode = "package" | "historical";
 
@@ -125,9 +132,10 @@ export const BASE_PLAN: Levers = {
 };
 
 export const STRETCH_PLAN: Levers = {
-  // Deposit pilot is off by default (model-tested: about Rs 0.1L); it stays available as an optional setting.
+  // Deposit pilot and premium pricing are off by default (deposit: about Rs 0.1L in simulation; premium: 2025 budgets
+  // top out at Rs 2L, below the Rs 2.5L title premium). Both stay available as optional settings.
   ...OFF, s1_recovery: 0.8, s2_reminder_effect: 0.25, s2_advance_pilot: false, s2_gating_effect: 0.25,
-  s3_referral_uplift: 0.6, s4_inbound_uplift: 0.5, s5_premium: true, s5_addon: true, s6_extension: true, s6_volume_uplift: 0.25,
+  s3_referral_uplift: 0.6, s4_inbound_uplift: 0.5, s5_premium: false, s5_addon: true, s6_extension: true, s6_volume_uplift: 0.25,
 };
 
 export const PAYMENT_WORLDS = [
@@ -139,6 +147,7 @@ export type WorldId = (typeof PAYMENT_WORLDS)[number]["id"];
 
 export const DEFAULT_UNCERTAINTY: Omit<Uncertainty, "median_delay_days"> = {
   sigma: 0.6, invoice_lag_days: 0, rejection_bias: "random", withdrawal_rate: 0,
+ signing_deadline_days: 10,
 };
 
 /** Which levers each strategy factor switches on (used for Shapley: a factor present = its plan values). */
@@ -243,23 +252,27 @@ function drawUniverse(cal: Calibration, seed: number, extensionDays: number): Ca
 
 // ---------------------------------------------------------------- one scenario on one universe
 export type SimResult = {
-  cash_before_festival: number; confirmed_cash_value: number; cash_deals: number; inkind_deals: number;
+  cash_before_festival: number; confirmed_cash_value: number; cash_deals: number; inkind_deals: number; inkind_declined: number;
   missed_deadline: number; rejected_demand: number; rejected_demand_value: number; declined_gated_terms: number;
   recovered_deals: number; tier_sold: Record<string, number>; confirmed_days: number[];
   /** opportunities worked (incl. by S1), S1-recovered opportunities, and sold packages whose buyer had >= Rs 15k budget left over, by tier */
   worked: number; recovered_worked: number; slack15_by_tier: Record<string, number>; downgraded: number;
-  prospects: number; addons: number;
+  prospects: number; qualified: number; addons: number;
+  /** arrival day of each prospect, by channel (for pace thresholds) */
+  arrivals: { introduction: number[]; web_inbound: number[] };
   /** workload spans as flat triples [kind, startDay, endDay]; kind 0 = prospect, 1 = worked opportunity, 2 = collection */
   spans: number[];
 };
 
 function runOne(cal: Calibration, universe: Candidate[], lv: Levers, un: Uncertainty, tiers: Tier[], mode: ValueMode): SimResult {
-  const deadline = cal.confirmation_deadline_day;
+  // The 2025 reproduction keeps 2025's own last confirmation; forward-looking runs use the stated deadline.
+  const deadline = mode === "historical" ? cal.confirmation_deadline_day : -un.signing_deadline_days;
+  let inkindCandidates = 0;
   const span = Math.max(1, cal.first_touch_max_day - cal.first_touch_min_day);
   const res: SimResult = {
-    cash_before_festival: 0, confirmed_cash_value: 0, cash_deals: 0, inkind_deals: 0, missed_deadline: 0,
+    cash_before_festival: 0, confirmed_cash_value: 0, cash_deals: 0, inkind_deals: 0, inkind_declined: 0, missed_deadline: 0,
     rejected_demand: 0, rejected_demand_value: 0, declined_gated_terms: 0, recovered_deals: 0, tier_sold: {}, confirmed_days: [],
-    worked: 0, recovered_worked: 0, slack15_by_tier: {}, downgraded: 0, prospects: 0, addons: 0, spans: [],
+    worked: 0, recovered_worked: 0, slack15_by_tier: {}, downgraded: 0, prospects: 0, qualified: 0, addons: 0, spans: [], arrivals: { introduction: [], web_inbound: [] },
   };
   const deals: { c: Candidate; tConf: number; budget: number }[] = [];
 
@@ -276,9 +289,11 @@ function runOne(cal: Calibration, universe: Candidate[], lv: Levers, un: Uncerta
     }
     if (c.uKeep >= keepProb) continue;
     res.prospects++; res.spans.push(0, c.arrival, c.arrival);
+    (res.arrivals as Record<string, number[]>)[c.channel]?.push(c.arrival);
 
     const p = cal.channels[c.channel];
     if (c.uQual >= p.p_qualified) continue;
+    res.qualified++;
     const pw = p.p_worked_given_qualified;
     const pwS1 = pw + lv.s1_recovery * (1 - pw);
     if (c.uWork >= pwS1) continue;
@@ -288,7 +303,7 @@ function runOne(cal: Calibration, universe: Candidate[], lv: Levers, un: Uncerta
     const pCash = p.p_cash_given_worked * (recovered ? lv.s1_quality : 1);
     const tConf = c.arrival + c.d1 + c.d2 + c.d3;
     if (c.uOut >= pCash) {
-      if (c.uOut < pCash + p.p_inkind_given_worked && tConf <= deadline) res.inkind_deals++;
+      if (c.uOut < pCash + p.p_inkind_given_worked && tConf <= deadline) inkindCandidates++;
       continue;
     }
     if (tConf > deadline) { res.missed_deadline++; continue; }
@@ -317,7 +332,8 @@ function runOne(cal: Calibration, universe: Candidate[], lv: Levers, un: Uncerta
       const tier = byPrice.find((t) => (remaining.get(t.id) ?? 0) > 0 && t.price_inr <= d.budget);
       if (!tier) { res.rejected_demand++; res.rejected_demand_value += d.budget; continue; }
       value = tier.price_inr;
-      if (lv.s5_premium && tier.premium_price_inr) {
+      // Premium only for sponsors whose budget covers it (2025 budgets top out at Rs 2L, so the title premium never sells).
+      if (lv.s5_premium && tier.premium_price_inr && d.budget >= tier.premium_price_inr) {
         if (d.c.uPremium < lv.s5_premium_acceptance) value = tier.premium_price_inr;
         else tConf += lv.s5_renegotiation_days;  // declined premium: renegotiate down to standard
         if (tConf > deadline) { res.missed_deadline++; continue; }
@@ -347,6 +363,10 @@ function runOne(cal: Calibration, universe: Candidate[], lv: Levers, un: Uncerta
       res.cash_before_festival += value;
     }
   }
+  // In-kind: the 2025 reproduction counts every in-kind deal; the plan accepts at most MAX_INKIND, on stalls cash left unsold.
+  res.inkind_deals = mode === "historical" ? inkindCandidates
+    : Math.min(inkindCandidates, MAX_INKIND, Math.max(0, remaining.get(INKIND_TIER) ?? 0));
+  res.inkind_declined = inkindCandidates - res.inkind_deals;
   return res;
 }
 
@@ -487,7 +507,8 @@ export type WorldResult = {
 export type RankingRow = {
   factor: Factor; name: string; hours: number; programme_hours: number; variable_hours: number;
   contribution_by_world: Record<string, number>; cash_per_hour_by_world: Record<string, number | null>;
-  worst_case_contribution: number; central_cash_per_hour: number | null; max_regret_per_hour: number | null;
+  worst_case_contribution: number; central_cash_per_hour: number | null; worst_world_cash_per_hour: number | null;
+  max_regret_per_hour: number | null;
   classification: "robust" | "conditional" | "experimental" | "deprioritised"; reason: string; saturation_note?: string;
 };
 
@@ -495,6 +516,7 @@ export type Sensitivities = {
   reminder_effect: { effect: number; base_p50: Record<string, number>; stretch_p50: Record<string, number> }[];
   addon_acceptance: { acceptance: number; stretch_p50: number; stretch_confirmed_mean: number; addons_mean: number }[];
   acquisition_at_saturation: { label: string; p50: Record<string, number>; confirmed_mean: number; turned_away: number }[];
+  signing_deadline: { days_before: number; base_p50: Record<string, number>; stretch_p50: Record<string, number> }[];
   effort_per_opportunity: { hours: number; bau_total: number; base_total: number; stretch_total: number;
     base_peak_p90: number; stretch_peak_p90: number; stretch_weeks_over_capacity: number }[];
 };
@@ -509,7 +531,8 @@ export type ForecastOutput = {
   effort_reconciliation: { plan: "base" | "stretch"; attributed_variable_hours: number; plan_minus_bau_variable_hours: number }[];
   sensitivities: Sensitivities | null;
   deterministic_sensitivity: { delay_days: number; cash_before_festival_inr: number }[];
-  ceilings: { packages: number; list_price_inr: number; premium_price_inr: number; experimental_inr: number };
+  /** experimental_inr = list price + premiums and add-ons only where a plan switches them on. */
+  ceilings: { packages: number; list_price_inr: number; premium_price_inr: number; addon_capacity_inr: number; experimental_inr: number };
   assumptions: Record<string, unknown>;
 };
 
@@ -559,7 +582,6 @@ function shapley(cal: Calibration, universes: Candidate[][], plan: Levers, un: U
 const variableHours = (e: Effort, p: number, w: number, d: number) =>
   e.hours_per_prospect * p + e.hours_per_worked_opportunity * w + e.hours_per_cash_deal_collection * d;
 
-const CLASS_ORDER = { robust: 0, conditional: 1, experimental: 2, deprioritised: 3 } as const;
 
 function rank(worlds: WorldResult[], which: "base" | "stretch", plan: Levers, effort: Effort, saturated: boolean): RankingRow[] {
   const central = worlds.find((w) => w.world === "moderate") ?? worlds[Math.floor(worlds.length / 2)];
@@ -593,6 +615,8 @@ function rank(worlds: WorldResult[], which: "base" | "stretch", plan: Levers, ef
     r.max_regret_per_hour = maxRegret;
     r.worst_case_contribution = Math.min(...Object.values(r.contribution_by_world));
     r.central_cash_per_hour = r.cash_per_hour_by_world[central.world];
+    const perHour = Object.values(r.cash_per_hour_by_world).filter((x): x is number => x !== null);
+    r.worst_world_cash_per_hour = perHour.length ? Math.min(...perHour) : null;
     const shares = worlds.map((w) => (totalUplift(w) > 0 ? r.contribution_by_world[w.world] / totalUplift(w) : 0));
     const positiveAll = worlds.every((w) => r.contribution_by_world[w.world] > 0);
     const material = shares.every((s) => s >= 0.05);
@@ -600,7 +624,7 @@ function rank(worlds: WorldResult[], which: "base" | "stretch", plan: Levers, ef
     if (!active.has(r.factor)) {
       r.classification = "deprioritised"; r.reason = "Switched off in this plan.";
     } else if (positiveAll && material) {
-      r.classification = "robust"; r.reason = "Adds pre-festival cash in every payment world and at least 5% of the uplift in each.";
+      r.classification = "robust"; r.reason = "Robust to payment speed: adds pre-festival cash in every payment world and at least 5% of the uplift in each (5% is a judgement call). Not robust to its own effect assumption being wrong.";
     } else if (centralPos && shares.some((s) => s >= 0.05)) {
       r.classification = "conditional"; r.reason = "Valuable in some payment worlds but small or negative in others.";
     } else if (centralPos && r.hours <= medianHours) {
@@ -614,7 +638,9 @@ function rank(worlds: WorldResult[], which: "base" | "stretch", plan: Levers, ef
       r.saturation_note = "Package inventory is nearly sold out in this plan, so some of the extra demand these strategies create is turned away.";
     }
   }
-  return rows.sort((a, b) => CLASS_ORDER[a.classification] - CLASS_ORDER[b.classification]
+  // Minimax regret: lowest worst-case shortfall per team-hour first; strategies switched off in the plan go last.
+  return rows.sort((a, b) => Number(!active.has(a.factor)) - Number(!active.has(b.factor))
+    || (a.max_regret_per_hour ?? Infinity) - (b.max_regret_per_hour ?? Infinity)
     || (b.central_cash_per_hour ?? -Infinity) - (a.central_cash_per_hour ?? -Infinity));
 }
 
@@ -681,6 +707,11 @@ export function runForecast(input: ForecastInput): ForecastOutput {
       reminder_effect: [0, 0.1, 0.25].map((effect) => ({
         effect, base_p50: byWorld({ ...input.base, s2_reminder_effect: effect }), stretch_p50: byWorld({ ...input.stretch, s2_reminder_effect: effect }),
       })),
+      signing_deadline: [10, 5, 3].map((days_before) => {
+        const byWorldUn = (lv: Levers) => Object.fromEntries(worlds.map((w) => [w.id,
+          p50(universes.map((u) => runOne(cal, u, lv, { ...unBase, signing_deadline_days: days_before, median_delay_days: w.median_delay_days }, tiers, "package")))]));
+        return { days_before, base_p50: byWorldUn(input.base), stretch_p50: byWorldUn(input.stretch) };
+      }),
       addon_acceptance: [0, 0.4, 0.6].map((acceptance) => {
         const rs = runAll({ ...input.stretch, s5_addon: acceptance > 0, s5_addon_acceptance: acceptance }, cw);
         return { acceptance, stretch_p50: p50(rs), stretch_confirmed_mean: mean(rs, (r) => r.confirmed_cash_value), addons_mean: mean(rs, (r) => r.addons) };
@@ -703,8 +734,11 @@ export function runForecast(input: ForecastInput): ForecastOutput {
     delay_days: d,
     cash_before_festival_inr: cal.historical.cash_wins.filter((w) => w.confirmed_day + d < 0).reduce((a, w) => a + w.value_inr, 0),
   }));
+  const listCeiling = tiers.reduce((a, t) => a + t.capacity * t.price_inr, 0);
   const premiumCeiling = tiers.reduce((a, t) => a + t.capacity * (t.premium_price_inr ?? t.price_inr), 0);
-  const addonLv = input.stretch.s5_addon ? input.stretch : input.base;
+  const anyPremium = input.base.s5_premium || input.stretch.s5_premium;
+  const addonLv = input.stretch.s5_addon ? input.stretch : input.base.s5_addon ? input.base : null;
+  const addonCeiling = addonLv ? addonLv.s5_addon_cap * addonLv.s5_addon_price : 0;
 
   return {
     sims, seed, effort,
@@ -721,9 +755,8 @@ export function runForecast(input: ForecastInput): ForecastOutput {
     deterministic_sensitivity: fixed,
     ceilings: {
       packages: capacity,
-      list_price_inr: tiers.reduce((a, t) => a + t.capacity * t.price_inr, 0),
-      premium_price_inr: premiumCeiling,
-      experimental_inr: premiumCeiling + (addonLv.s5_addon || input.stretch.s5_addon ? addonLv.s5_addon_cap * addonLv.s5_addon_price : 0),
+      list_price_inr: listCeiling, premium_price_inr: premiumCeiling, addon_capacity_inr: addonCeiling,
+      experimental_inr: (anyPremium ? premiumCeiling : listCeiling) + addonCeiling,
     },
     assumptions: {
       warm_channels_only: "Cold outreach produced no surviving deal in 2025 and is not a modelled revenue source.",
@@ -732,6 +765,11 @@ export function runForecast(input: ForecastInput): ForecastOutput {
       deal_value_basis: "Each sponsor's budget is drawn from 2025 cash deal values; it buys the most expensive available package its budget covers, first come first served. Calibration check uses the raw 2025 values instead.",
       bau: "12 weeks, 2025 funnel rates, full invoice due at confirmation, invoice lag as set, no collection improvement.",
       add_on: "Offered on any package; bought only when the sponsor's budget has room and it is accepted; capped by deliverables. Fulfilment cost is not modelled.",
+      premium: "Off by default. When on, sold only to sponsors whose budget covers the premium price; 2025 budgets top out at Rs 2L, so the Rs 2.5L title premium cannot sell.",
+      in_kind: `Cash packages are allocated first; in-kind deals are accepted only on unsold stalls, at most ${MAX_INKIND}. In-kind never counts as cash.`,
+      signing_deadline: `Deals must sign at least ${unBase.signing_deadline_days} days before the festival (delivery lead time; an assumption). The 2025 reproduction uses 2025's own last confirmation.`,
+      staffing: "Forecasts assume the simulated workload gets staffed. Team capacity is checked, not enforced: a plan with frequent overload needs extra hours to deliver its figures.",
+      budget_and_allocations: "Strategy effects are assumptions set on this page. The acquisition budget and individual team allocations do not change them; only total weekly team hours feed the capacity check.",
       deposit_pilot: "Off by default: in simulation it added about Rs 0.1L. Model-tested only, not tested with sponsors.",
       workload: "Variable hours (per prospect, per worked opportunity, per cash deal) are attributed to strategies by Shapley; weekly capacity is checked on simulated workload, not on the attribution.",
       sigma: unBase.sigma, invoice_lag_days: unBase.invoice_lag_days, rejection_bias: unBase.rejection_bias, withdrawal_rate: unBase.withdrawal_rate,

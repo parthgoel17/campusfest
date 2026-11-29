@@ -3,6 +3,8 @@ import { readFn, sql } from "@/lib/db";
 import type { PipelineRow, Unworked } from "@/lib/types";
 import { evaluate } from "./calc";
 import { getForecast } from "@/lib/forecast/server";
+import { ValidationError } from "@/lib/forecast/validate";
+import { BASE_PLAN, STRETCH_PLAN, DEFAULT_UNCERTAINTY } from "@/lib/forecast/engine";
 
 type Json = Record<string, unknown>;
 export type Proposal =
@@ -30,12 +32,14 @@ export const TOOL_DECLARATIONS = [
   { name: "get_cash_summary", description: "Confirmed cash vs invoiced vs collected (before the festival, after it, total; recorded vs simulated) vs overdue, per deal, plus receipts held on deals that are no longer confirmed. The source data has no invoices or receipts; only app-entered or simulated records appear.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_tasks", description: "Tasks in the management tool with owner, due date, status, priority, link and origin.", parametersJsonSchema: { type: "object", properties: { status: { type: "string", enum: ["open", "all", "done"] } } } },
   { name: "get_resources", description: "Acquisition budget (approved, planned, committed, spent, remaining) by line and strategy, and team-hours per week available vs allocated by person and strategy. These are planning inputs entered in the app, not source data.", parametersJsonSchema: { type: "object", properties: {} } },
-  { name: "run_forecast", description: "Run the sponsorship forecast engine (the same one the Plan page uses): cash received before the festival under business as usual, the base plan and the stretch plan in three payment worlds (10/30/60-day median delays); Shapley attribution of cash and of extra deal work per strategy (S1-S6); effort-based ranking (team-hours, rupees per hour, robustness class); weekly team workload against capacity; stress tests (payment follow-up effect 0/10/25%, add-on take-up 0/40/60%, stretch without S3/S4, 2/4/8 hours per worked opportunity); inventory use. Optional overrides: base/stretch levers (fractions, e.g. 0.3 = 30%), uncertainty settings, effort hours.", parametersJsonSchema: { type: "object", properties: {
+  { name: "run_forecast", description: "Run the sponsorship forecast engine, the same one and the same settings as the Plan page. With no overrides it returns exactly the forecast the user sees on the Plan page (their saved settings, 300 simulations, fixed seed). Overrides are a what-if applied on top of the saved settings and are NOT saved. It reports cash received before the festival under business as usual, the base plan and the stretch plan in three payment worlds (10/30/60-day median delays); Shapley attribution of cash and of extra deal work per strategy (S1-S6); effort-based ranking (team-hours, rupees per hour, robustness class); weekly team workload against capacity; stress tests (payment follow-up effect 0/10/25%, signing deadline 10/5/3 days, add-on take-up 0/40/60%, stretch without S3/S4, 2/4/8 hours per worked opportunity); inventory use. Optional overrides: base/stretch levers (fractions, e.g. 0.3 = 30%), uncertainty settings, effort hours. Out-of-range values are rejected with the allowed range.", parametersJsonSchema: { type: "object", properties: {
       base: { type: "object", description: "Lever overrides for the base plan, e.g. {\"s3_referral_uplift\": 0.4}. Keys: s1_recovery, s1_quality, s2_reminder_effect, s2_advance_pilot, s2_acceptance_loss, s2_gating_effect, s3_referral_uplift, s4_inbound_uplift, s5_premium, s5_premium_acceptance, s5_addon, s5_addon_price, s5_addon_acceptance, s5_addon_cap, s6_extension, s6_volume_uplift" },
       stretch: { type: "object", description: "Lever overrides for the stretch plan (same keys)" },
-      uncertainty: { type: "object", description: "Overrides: sigma, invoice_lag_days, rejection_bias (random|slow_payers|high_value), withdrawal_rate" },
+      uncertainty: { type: "object", description: "Overrides: sigma, invoice_lag_days, rejection_bias (random|slow_payers|high_value), withdrawal_rate, signing_deadline_days" },
+      include_app_edits: { type: "boolean", description: "Calibrate on the data including app edits instead of the original 2025 dataset (default: the Plan page's choice)" },
       effort: { type: "object", description: "Overrides in hours: hours_per_worked_opportunity (default 4), hours_per_prospect (0.5), hours_per_cash_deal_collection (1)" } } } },
   { name: "lookup", description: "Find a brand, opportunity or campaign by name or ID and return its record and history up to the snapshot date (records dated after it are excluded).", parametersJsonSchema: { type: "object", properties: { query: { type: "string" }, as_of: date }, required: ["query"] } },
+  { name: "get_package_fill", description: "Live package inventory per tier as of the snapshot: confirmed cash deals, probability-weighted open pipeline (close rates from deals already closed by the snapshot), expected fill, remaining slots, the Slide 3 status (under 70%, 70-90%, over 90%, sold out) and the recommended action. Deal tiers are set on the deal or inferred from its value.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_data_coverage", description: "What the data can and cannot answer (no cash receipts, no costs, no loss reasons, no package/tier, no causal proof). Call before answering anything that may depend on missing data.", parametersJsonSchema: { type: "object", properties: {} } },
   { name: "calculate", description: "Exact arithmetic. Use for every calculation (sums, ratios, percentages, projections). Supports + - * / ^ ( ) and numbers.", parametersJsonSchema: { type: "object", properties: { expression: { type: "string" } }, required: ["expression"] } },
   { name: "run_sql", description: "Read-only SQL (one SELECT/WITH statement, max 200 rows, 4s timeout) for questions the other tools cannot answer. Prefer the metric tools for standard metrics so definitions stay consistent. Remember as-of rules: filter timestamps with < cf_cutoff('YYYY-MM-DD'::date) and use qual_asof(date)/opps_asof(date) for latest versions.", parametersJsonSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
@@ -171,6 +175,7 @@ async function executeToolRaw(name: string, args: Json, ctx: { asOf: string; pro
       return { date_a: a, date_b: b, change_b_minus_a: change };
     }
     case "get_cash_summary": return readFn("cash_summary", d);
+    case "get_package_fill": return readFn("package_fill", d);
     case "get_tasks": {
       const st = (args.status as string) || "open";
       const rows = await sql`SELECT t.task_id, t.title, t.description, t.owner_id, tm.owner_name, to_char(t.due_date,'YYYY-MM-DD') AS due_date, t.priority, t.status, t.related_type, t.related_id, t.origin, t.evidence
@@ -182,7 +187,11 @@ async function executeToolRaw(name: string, args: Json, ctx: { asOf: string; pro
     case "get_data_coverage": return readFn("data_coverage");
     case "get_resources": return readFn("resource_summary");
     case "run_forecast": {
-      const f = await getForecast({ base: args.base as never, stretch: args.stretch as never, uncertainty: args.uncertainty as never, effort: args.effort as never, sims: 200 });
+      const ov: Record<string, unknown> = {};
+      for (const k of ["base", "stretch", "uncertainty", "effort", "include_app_edits"]) if (args[k] !== undefined) ov[k] = args[k];
+      let f;
+      try { f = await getForecast(Object.keys(ov).length ? { overrides: ov } : {}); }
+      catch (e) { if (e instanceof ValidationError) return { error: e.message, problems: e.problems }; throw e; }
       const r0 = (v: number) => Math.round(v), r1 = (v: number) => Number(v.toFixed(1));
       const brief = (sc: (typeof f.worlds)[number]["bau"]) => ({
         cash_before_festival_p10: r0(sc.cash_before_festival.p10), cash_before_festival_p50: r0(sc.cash_before_festival.p50),
@@ -196,9 +205,20 @@ async function executeToolRaw(name: string, args: Json, ctx: { asOf: string; pro
       const shap = (rows: (typeof f.worlds)[number]["shapley_base"]) => rows.map((r) => ({ factor: r.factor, mean_inr: r0(r.mean), share: Number(r.share_of_uplift.toFixed(3)), extra_worked_opportunities: r1(r.extra_worked) }));
       const rank = (rows: typeof f.ranking_base) => rows.map((r) => ({ factor: r.factor, name: r.name, class: r.classification, reason: r.reason,
         team_hours: r0(r.hours), programme_hours: r0(r.programme_hours), deal_work_hours: r0(r.variable_hours),
+        worst_regret_per_hour: r.max_regret_per_hour === null ? null : r0(r.max_regret_per_hour),
+        worst_world_cash_per_hour: r.worst_world_cash_per_hour === null ? null : r0(r.worst_world_cash_per_hour),
         cash_per_hour_moderate: r.central_cash_per_hour === null ? null : r0(r.central_cash_per_hour), saturation_note: r.saturation_note }));
       return {
-        note: "Model output, not data. Strategy settings and workload hours are assumptions; payment worlds carry no probabilities. Shapley splits the MEAN uplift; headline figures are medians (P50).",
+        note: "Model output, not data. Strategy settings and workload hours are assumptions; payment worlds carry no probabilities. Shapley splits the MEAN uplift; headline figures are medians (P50). Figures assume the workload gets staffed (capacity is checked, not enforced). 'Robust' means robust to payment speed only, not to a strategy's own effect assumption.",
+        settings: f.settings.source === "saved"
+          ? `Plan page's saved settings (saved ${f.settings.saved_at})${f.settings.overrides ? " plus this what-if, not saved" : ""}`
+          : `Default settings (none saved on the Plan page)${f.settings.overrides ? " plus this what-if, not saved" : ""}`,
+        changed_from_defaults: {
+          base: Object.fromEntries(Object.entries(f.params.base).filter(([k, v]) => BASE_PLAN[k as keyof typeof BASE_PLAN] !== v).map(([k, v]) => [k, { now: v, default: BASE_PLAN[k as keyof typeof BASE_PLAN] }])),
+          stretch: Object.fromEntries(Object.entries(f.params.stretch).filter(([k, v]) => STRETCH_PLAN[k as keyof typeof STRETCH_PLAN] !== v).map(([k, v]) => [k, { now: v, default: STRETCH_PLAN[k as keyof typeof STRETCH_PLAN] }])),
+          uncertainty: Object.fromEntries(Object.entries(f.params.uncertainty).filter(([k, v]) => DEFAULT_UNCERTAINTY[k as keyof typeof DEFAULT_UNCERTAINTY] !== v).map(([k, v]) => [k, { now: v, default: DEFAULT_UNCERTAINTY[k as keyof typeof DEFAULT_UNCERTAINTY] }])),
+          include_app_edits: f.params.include_app_edits,
+        },
         calibration_check: f.calibration_check, params: f.params,
         worlds: f.worlds.map((w) => ({ world: w.world, median_delay_days: w.median_delay_days,
           bau: brief(w.bau), base: brief(w.base), stretch: brief(w.stretch),

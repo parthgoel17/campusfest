@@ -198,3 +198,70 @@ def test_forecast_calibration_matches_reference(pg):
             assert 0 < ch[k] <= 1
         assert abs(ch["p_cash_given_worked"] + ch["p_inkind_given_worked"] - 1) < 1e-9
     assert c["last_winning_touch_day"] == -28
+
+
+# ---------------------------------------------------------------- review round 3
+def test_calibration_ignores_app_edits_by_default(pg):
+    """An evaluator's edit must not move the 2025 benchmark unless recalibration is asked for."""
+    before = one(pg, "SELECT forecast_calibration()")
+    lost = one(pg, """SELECT opportunity_id FROM opps_asof('2025-04-20') WHERE stage='lost' ORDER BY 1 LIMIT 1""")
+    one(pg, "SELECT app_set_opportunity_stage(p_opportunity_id => %s, p_stage => 'partner_confirmed', p_date => '2025-04-05', "
+            "p_confirmed_value => 100000, p_proposed_value => 100000)", lost)
+    after = one(pg, "SELECT forecast_calibration()")
+    with_app = one(pg, "SELECT forecast_calibration(true)")
+    assert after["historical"] == before["historical"] and after["channels"] == before["channels"]
+    assert after["calibration_mode"] == "original 2025 dataset"
+    assert with_app["calibration_mode"] == "including app edits"
+    assert with_app["historical"]["cash_deals"] == before["historical"]["cash_deals"] + 1
+
+
+def test_package_fill_counts_confirmed_and_weighted_pipeline(pg):
+    f = one(pg, "SELECT package_fill('2025-03-15')")
+    tiers = {t["tier_id"]: t for t in f["tiers"]}
+    assert sum(t["capacity"] for t in f["tiers"]) == 34
+    assert f["total"]["confirmed"] == sum(t["confirmed"] for t in f["tiers"])
+    for t in f["tiers"]:
+        exp = (t["confirmed"] + t["expected_pipeline"]) / t["capacity"]
+        assert abs(float(t["expected_fill"]) - exp) < 0.002
+        assert t["remaining_slots"] == max(t["capacity"] - t["confirmed"], 0)
+    for r in f["close_rates"]:   # only outcomes known at the snapshot, smoothed
+        assert abs(float(r["p_close"]) - (r["won"] + 1) / (r["closed"] + 2)) < 0.001
+    # setting a tier by hand moves the deal and is undone by reset
+    open_deal = next(d for d in f["deals"] if d["stage"] in ("proposal_sent", "negotiating") and d["tier"] != "stall")
+    one(pg, "SELECT app_set_opportunity_tier(%s, 'stall')", open_deal["opportunity_id"])
+    g = one(pg, "SELECT package_fill('2025-03-15')")
+    moved = next(d for d in g["deals"] if d["opportunity_id"] == open_deal["opportunity_id"])
+    assert moved["tier"] == "stall" and moved["tier_set"] is True
+    raises(pg, "app_set_opportunity_tier", open_deal["opportunity_id"], "platinum", match="Unknown package tier")
+    one(pg, "SELECT app_reset_to_source()")
+    assert one(pg, "SELECT count(*) FROM opportunities WHERE proposed_tier IS NOT NULL") == 0
+
+
+def test_collection_timing_and_promises(pg):
+    opp = confirmed_cash_deal(pg)
+    inv1 = one(pg, "SELECT app_create_invoice(p_opportunity_id => %s, p_amount => 10000, p_issued => '2025-03-05', "
+                   "p_due => '2025-03-20', p_promised => '2025-03-12')", opp)["invoice_id"]
+    inv2 = invoice(pg, opp, 10000, issued="2025-03-06")
+    one(pg, "SELECT app_record_payment(%s, 10000, '2025-03-15')", inv1)   # paid 10 days after issue, after its promise
+    t = one(pg, "SELECT cash_summary('2025-03-26')")["collection_timing"]
+    assert t["invoices"] == 2 and t["paid_in_full"] == 1 and t["open"] == 1
+    assert float(t["median_invoice_to_payment_days_paid_only"]) == 10.0
+    assert abs(float(t["oldest_open_invoice_age_days"]) - 20) < 0.5    # issued 6 Mar, measured at end of 26 Mar
+    assert abs(float(t["median_days_to_pay_counting_open"]) - 15) < 0.5  # median of 10 and about 20
+    assert t["with_promised_pay_date"] == 1 and t["missed_promises"] == 1
+    one(pg, "SELECT app_set_invoice_promise(%s, '2025-03-30')", inv2)
+    assert one(pg, "SELECT cash_summary('2025-03-26')")["collection_timing"]["with_promised_pay_date"] == 2
+    raises(pg, "app_set_invoice_promise", inv2, "2025-03-01", match="before the issue date")
+
+
+def test_plan_settings_persist_and_reset(pg):
+    import json
+    assert one(pg, "SELECT plan_settings_get()") is None
+    one(pg, "SELECT app_save_plan_settings(%s::jsonb, 'test')", json.dumps({"base": {"s3_referral_uplift": 0.4}}))
+    got = one(pg, "SELECT plan_settings_get()")
+    assert got["params"]["base"]["s3_referral_uplift"] == 0.4 and got["updated_by"] == "test"
+    one(pg, "SELECT app_save_plan_settings(NULL)")
+    assert one(pg, "SELECT plan_settings_get()") is None
+    one(pg, "SELECT app_save_plan_settings(%s::jsonb)", json.dumps({"base": {}}))
+    one(pg, "SELECT app_reset_to_source()")
+    assert one(pg, "SELECT plan_settings_get()") is None

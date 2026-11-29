@@ -4,14 +4,17 @@ import { first, resolveAsOf, type SearchParams } from "@/lib/asof";
 import { day, rupees } from "@/lib/format";
 import type { PipelineRow } from "@/lib/types";
 import { AlertChip, ChannelTag, PageHeader, SourceTag, StagePill } from "@/components/bits";
-import { StageDialog, TaskDialog } from "@/components/forms";
+import { StageDialog, TaskDialog, TierDialog } from "@/components/forms";
+import { PackageFill, type PackageFillData } from "@/components/PackageFill";
 
 const ORDER = { stalled: 0, at_risk: 1, on_track: 2, closed: 3 } as const;
 
 export default async function Pipeline({ searchParams }: { searchParams: SearchParams }) {
   const sp = await searchParams;
   const asOf = await resolveAsOf(searchParams);
-  const [rows, team] = await Promise.all([readFn<PipelineRow[]>("pipeline", asOf), getTeam()]);
+  const [rows, team, fill] = await Promise.all([readFn<PipelineRow[]>("pipeline", asOf), getTeam(), readFn<PackageFillData>("package_fill", asOf)]);
+  const tierOf = new Map(fill.deals.map((d) => [d.opportunity_id, d]));
+  const tierLabel = new Map(fill.tiers.map((t) => [t.tier_id, t.label]));
   const alert = first(sp, "alert");
   const channel = first(sp, "channel");
   const view = first(sp, "view") ?? "open";
@@ -37,6 +40,7 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
         title="Pipeline"
         intro="Every deal at this date with an alert state. At risk means longer in a stage than any won deal took. Stalled means the brand went dormant or unqualified, nothing moved for 14 days, or there is not enough time left to close."
       />
+      <PackageFill data={fill} />
       <div className="mb-4 flex flex-wrap items-center gap-2">
         {[["open", "Open"], ["closed", "Closed"], ["all", "All"]].map(([v, l]) => (
           <Link key={v} href={link({ view: v, alert: undefined })} className={chip(view === v)}>{l}</Link>
@@ -64,7 +68,11 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
                   <div className="text-xs text-muted">{r.opportunity_id}, {r.campaign_name} <ChannelTag group={r.channel_group} /></div>
                 </td>
                 <td><StagePill stage={r.stage} /><div className="text-xs text-muted">since {day(r.stage_since, true)}</div></td>
-                <td className="num">{rupees(r.stage === "partner_confirmed" ? r.confirmed_value_inr : r.proposed_value_inr)}<div className="text-xs text-muted">{r.support_type === "in_kind" ? "In-kind" : "Cash"}</div></td>
+                <td className="num">{rupees(r.stage === "partner_confirmed" ? r.confirmed_value_inr : r.proposed_value_inr)}<div className="text-xs text-muted">{r.support_type === "in_kind" ? "In-kind" : (() => {
+                  const t = tierOf.get(r.opportunity_id);
+                  if (!t) return "Cash";
+                  return t.tier ? `${tierLabel.get(t.tier)}${t.tier_set ? "" : ", inferred"}` : "Cash, no package";
+                })()}</div></td>
                 <td>{r.owner_name}</td>
                 <td className="num">{r.alert === "closed" ? "—" : Math.floor(r.days_in_stage)}</td>
                 <td className="max-w-64">
@@ -75,6 +83,8 @@ export default async function Pipeline({ searchParams }: { searchParams: SearchP
                 <td className="whitespace-nowrap">
                   <div className="flex gap-1">
                     <StageDialog opp={r} asOf={asOf} />
+                    {r.support_type === "cash" && r.alert !== "closed" || r.stage === "partner_confirmed" && r.support_type === "cash"
+                      ? <TierDialog opp={r} tiers={fill.tiers} current={tierOf.get(r.opportunity_id)?.tier ?? null} inferred={!tierOf.get(r.opportunity_id)?.tier_set} /> : null}
                     <TaskDialog team={team} asOf={asOf} defaults={{ title: `Next step with ${r.brand_name}`, related_type: "opportunity", related_id: r.opportunity_id, owner_id: r.owner_id }} />
                   </div>
                 </td>

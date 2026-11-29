@@ -7,7 +7,12 @@ import { FACTOR_NAMES } from "@/lib/forecast/engine";
 import { rupees } from "@/lib/format";
 import { WorkloadChart } from "./WorkloadChart";
 
-type Full = ForecastOutput & { params: { base: Levers; stretch: Levers; uncertainty: Omit<Uncertainty, "median_delay_days">; effort: Effort } };
+import { LEVER_RULES } from "@/lib/forecast/validate";
+
+type Full = ForecastOutput & {
+  params: { base: Levers; stretch: Levers; uncertainty: Omit<Uncertainty, "median_delay_days">; effort: Effort; include_app_edits: boolean };
+  settings: { source: "saved" | "defaults"; saved_at: string | null; saved_by: string | null };
+};
 type PlanKey = "bau" | "base" | "stretch";
 
 // Always in lakhs so every figure on the page reads on one scale.
@@ -22,7 +27,7 @@ const hrs = (v: number) => `${Math.round(v)}h`;
 const PLAN_LABEL: Record<PlanKey, string> = { bau: "Business as usual", base: "Base plan", stretch: "Stretch plan" };
 
 const CLASS = {
-  robust: { label: "Robust", cls: "bg-teal-soft text-teal" },
+  robust: { label: "Robust to payment speed", cls: "bg-teal-soft text-teal" },
   conditional: { label: "Conditional", cls: "bg-amber-soft text-amber" },
   experimental: { label: "Experimental", cls: "bg-marigold-soft text-marigold-deep" },
   deprioritised: { label: "Deprioritised", cls: "bg-surface text-muted" },
@@ -46,6 +51,11 @@ function ScenarioCard({ title, desc, s, worlds, pick }: { title: string; desc: s
         <dt className="text-muted">Budgets of sponsors turned away</dt><dd className="nums">{s.mean_rejected_demand > 0.05 ? `${L(s.mean_rejected_demand_value)} (${s.mean_rejected_demand.toFixed(1)} sponsors)` : "None"}</dd>
         {wl && <><dt className="text-muted">Team-hours, busiest week</dt><dd className="nums">{hrs(wl.peak_week_mean)} of {hrs(wl.capacity_per_week)}</dd></>}
       </dl>
+      {wl && wl.share_sims_over_capacity >= 0.2 && (
+        <p className="mt-3 rounded-md bg-amber-soft px-3 py-2 text-sm text-amber">
+          Needs extra hours: some week exceeds team capacity in {pctTxt(wl.share_sims_over_capacity)} of runs ({wl.weeks_over_capacity_mean.toFixed(1)} weeks on average). These figures assume that work gets staffed.
+        </p>
+      )}
     </div>
   );
 }
@@ -74,7 +84,7 @@ function RankingTable({ rows, worlds }: { rows: RankingRow[]; worlds: { world: s
   return (
     <table className="data">
       <thead>
-        <tr><th>Strategy</th><th>Class</th>{worlds.map((w) => <th key={w.world} className="num">{w.label}</th>)}<th className="num">Team-hours</th><th className="num">₹ per hour (moderate)</th><th className="num">Worst regret ₹/hr</th></tr>
+        <tr><th>Strategy</th><th>Class</th>{worlds.map((w) => <th key={w.world} className="num">{w.label}</th>)}<th className="num">Team-hours</th><th className="num">₹ per hour, moderate</th><th className="num">₹ per hour, weakest world</th><th className="num">Worst regret ₹/hr</th></tr>
       </thead>
       <tbody>
         {rows.map((r) => (
@@ -84,6 +94,7 @@ function RankingTable({ rows, worlds }: { rows: RankingRow[]; worlds: { world: s
             {worlds.map((w) => <td key={w.world} className={`num ${r.contribution_by_world[w.world] < 0 ? "text-brick" : ""}`}>{L(r.contribution_by_world[w.world])}</td>)}
             <td className="num whitespace-nowrap">{Math.round(r.hours)}<div className="text-xs text-muted">{Math.round(r.programme_hours)} programme + {Math.round(r.variable_hours)} deal work</div></td>
             <td className="num">{r.central_cash_per_hour === null ? "—" : rupees(Math.round(r.central_cash_per_hour))}</td>
+            <td className="num">{r.worst_world_cash_per_hour === null ? "—" : rupees(Math.round(r.worst_world_cash_per_hour))}</td>
             <td className="num text-muted">{r.max_regret_per_hour === null ? "—" : rupees(Math.round(r.max_regret_per_hour))}</td>
           </tr>
         ))}
@@ -111,9 +122,11 @@ const LEVER_FIELDS: { key: keyof Levers; label: string; kind: "pct" | "bool" | "
   { key: "s6_volume_uplift", label: "S6 extra prospects from earlier start", kind: "pct" },
 ];
 
-function LeverInput({ v, kind, onChange, label }: { v: number | boolean; kind: "pct" | "bool" | "inr" | "num"; onChange: (v: number | boolean) => void; label: string }) {
+function LeverInput({ v, kind, onChange, label, field }: { v: number | boolean; kind: "pct" | "bool" | "inr" | "num"; onChange: (v: number | boolean) => void; label: string; field: keyof Levers }) {
   if (kind === "bool") return <input type="checkbox" aria-label={label} checked={Boolean(v)} onChange={(e) => onChange(e.target.checked)} className="h-4 w-4" />;
-  return <input type="number" aria-label={label} className="input w-24 py-0.5 text-right" step={kind === "pct" ? 5 : kind === "inr" ? 1000 : 1}
+  const r = LEVER_RULES[field];
+  const lim = r.kind === "num" ? (kind === "pct" ? { min: r.min * 100, max: r.max * 100 } : { min: r.min, max: r.max }) : {};
+  return <input type="number" aria-label={label} {...lim} className="input w-24 py-0.5 text-right" step={kind === "pct" ? 5 : kind === "inr" ? 1000 : 1}
     value={kind === "pct" ? Math.round(Number(v) * 100) : Number(v)}
     onChange={(e) => onChange(kind === "pct" ? Number(e.target.value) / 100 : Number(e.target.value))} />;
 }
@@ -124,6 +137,8 @@ export function PlanView({ initial }: { initial: Full }) {
   const [stretch, setStretch] = useState<Levers>(initial.params.stretch);
   const [unc, setUnc] = useState(initial.params.uncertainty);
   const [eff, setEff] = useState(initial.params.effort);
+  const [includeApp, setIncludeApp] = useState(initial.params.include_app_edits);
+  const [problems, setProblems] = useState<string[]>([]);
   const [worldId, setWorldId] = useState("moderate");
   const [which, setWhich] = useState<"base" | "stretch">("base");
   const [loadPlan, setLoadPlan] = useState<PlanKey>("base");
@@ -135,19 +150,27 @@ export function PlanView({ initial }: { initial: Full }) {
   const sens = data.sensitivities;
   const wl = w[loadPlan].workload!;
   const run = async (body: object) => {
-    setBusy(true); setErr(null);
+    setBusy(true); setErr(null); setProblems([]);
     try {
       const r = await fetch("/api/forecast", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const j = await r.json();
-      if (!r.ok) throw new Error(j.error);
-      setData(j); setBase(j.params.base); setStretch(j.params.stretch); setUnc(j.params.uncertainty); setEff(j.params.effort);
+      if (!r.ok) { if (j.problems) setProblems(j.problems); throw new Error(j.problems ? "Some settings are out of range; nothing was saved." : j.error); }
+      setData(j); setBase(j.params.base); setStretch(j.params.stretch); setUnc(j.params.uncertainty); setEff(j.params.effort); setIncludeApp(j.params.include_app_edits);
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
   };
+  const saveAndRun = () => run({ settings: { base, stretch, uncertainty: unc, include_app_edits: includeApp,
+    effort: { hours_per_worked_opportunity: eff.hours_per_worked_opportunity, hours_per_prospect: eff.hours_per_prospect, hours_per_cash_deal_collection: eff.hours_per_cash_deal_collection } } });
   const tab = (active: boolean) => `rounded-full border px-3 py-1 text-sm ${active ? "border-ink bg-ink text-white" : "border-line bg-white"}`;
   const medianDiff = (k: "base" | "stretch") => w[k].cash_before_festival.p50 - w.bau.cash_before_festival.p50;
 
   return (
     <div className="flex flex-col gap-5">
+      <p className="text-sm text-muted" data-testid="settings-source">
+        {data.settings.source === "saved"
+          ? <>Showing the saved plan settings (saved {new Date(data.settings.saved_at!).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" })}). The copilot uses the same settings.</>
+          : <>Showing the default settings. Change any assumption below and choose Save and run; the copilot will use the same settings.</>}
+        {" "}Calibrated on the {data.params.include_app_edits ? "data including app edits" : "original 2025 dataset"}. Figures assume the simulated workload gets staffed.
+      </p>
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Payment world">
         <span className="text-sm text-muted">Payment world:</span>
         {data.worlds.map((x) => (
@@ -187,7 +210,8 @@ export function PlanView({ initial }: { initial: Full }) {
         </div>
         <p className="mb-3 text-sm text-muted">
           Team-hours are each strategy&apos;s own programme plus its Shapley share of the extra deal work (prospects screened, opportunities worked, invoices chased),
-          so shared work is never counted twice. Worst regret is how far below the most efficient strategy it falls in its weakest world.
+          so shared work is never counted twice. Ordered by minimax regret: the lowest worst-case shortfall in ₹ per team-hour against the best strategy in the same payment world comes first.
+          &quot;Robust&quot; covers payment speed only, not the chance that a strategy&apos;s own assumed effect is wrong; the 5% share cut-off is a judgement call.
         </p>
         {(() => {
           const rows = which === "base" ? data.ranking_base : data.ranking_stretch;
@@ -256,6 +280,17 @@ export function PlanView({ initial }: { initial: Full }) {
                 ))}</tbody>
               </table>
             </div>
+            <div className="overflow-x-auto xl:col-span-2">
+              <h3 className="mb-1">If deals may sign closer to the festival</h3>
+              <table className="data">
+                <thead><tr><th>Signing deadline</th>{data.worlds.map((x) => <th key={`b${x.world}`} className="num">Base, {x.label.split(" ")[0].toLowerCase()}</th>)}{data.worlds.map((x) => <th key={`s${x.world}`} className="num">Stretch, {x.label.split(" ")[0].toLowerCase()}</th>)}</tr></thead>
+                <tbody>{sens.signing_deadline.map((r) => (
+                  <tr key={r.days_before}><td>{r.days_before} days before</td>
+                    {data.worlds.map((x) => <td key={`b${x.world}`} className="num">{L(r.base_p50[x.world])}</td>)}
+                    {data.worlds.map((x) => <td key={`s${x.world}`} className="num">{L(r.stretch_p50[x.world])}</td>)}</tr>
+                ))}</tbody>
+              </table>
+            </div>
             <div className="overflow-x-auto">
               <h3 className="mb-1">More acquisition once packages run out (stretch)</h3>
               <table className="data">
@@ -281,7 +316,7 @@ export function PlanView({ initial }: { initial: Full }) {
       <div className="grid gap-5 xl:grid-cols-2">
         <section className="panel overflow-x-auto p-5" aria-labelledby="inv-h">
           <h2 id="inv-h">Package inventory</h2>
-          <p className="mb-3 text-sm text-muted">Average packages sold out of capacity: {data.ceilings.packages} packages, {L(data.ceilings.list_price_inr)} at list price, {L(data.ceilings.premium_price_inr)} with both premiums, {L(data.ceilings.experimental_inr)} with premiums and every add-on. Sponsors buy the most expensive package their budget covers that is still available, first come first served.</p>
+          <p className="mb-3 text-sm text-muted">Average packages sold out of capacity: {data.ceilings.packages} packages, {L(data.ceilings.list_price_inr)} at list price{data.ceilings.addon_capacity_inr > 0 ? `, ${L(data.ceilings.experimental_inr)} with every add-on sold` : ""}. In-kind deals take no package except up to 2 unsold stalls. Sponsors buy the most expensive package their budget covers that is still available, first come first served.</p>
           <table className="data">
             <thead><tr><th>Package</th><th className="num">Capacity</th><th className="num">Business as usual</th><th className="num">Base</th><th className="num">Stretch</th></tr></thead>
             <tbody>
@@ -301,6 +336,7 @@ export function PlanView({ initial }: { initial: Full }) {
 
         <section className="panel p-5" aria-labelledby="cal-h">
           <h2 id="cal-h">Does the model reproduce 2025?</h2>
+          <p className="mb-1 text-sm text-muted">Calibrated on the {data.params.include_app_edits ? "data including app edits, so this benchmark moves when the data is edited" : "original 2025 dataset; app edits cannot move this benchmark"}.</p>
           <p className="mb-3 text-sm text-muted">Business as usual simulated with 2025&apos;s actual deal values, before any strategy. Nothing is forced to match. This shows calibration, not predictive accuracy.</p>
           <table className="data">
             <thead><tr><th></th><th className="num">Simulated</th><th className="num">2025 actual</th></tr></thead>
@@ -330,39 +366,44 @@ export function PlanView({ initial }: { initial: Full }) {
               {LEVER_FIELDS.map((f) => (
                 <tr key={f.key}>
                   <td className="text-sm">{f.label}{f.kind === "pct" ? " (%)" : f.kind === "inr" ? " (₹)" : ""}</td>
-                  <td className="num"><LeverInput label={`${f.label}, base`} v={base[f.key] as number | boolean} kind={f.kind} onChange={(v) => setBase({ ...base, [f.key]: v })} /></td>
-                  <td className="num"><LeverInput label={`${f.label}, stretch`} v={stretch[f.key] as number | boolean} kind={f.kind} onChange={(v) => setStretch({ ...stretch, [f.key]: v })} /></td>
+                  <td className="num"><LeverInput field={f.key} label={`${f.label}, base`} v={base[f.key] as number | boolean} kind={f.kind} onChange={(v) => setBase({ ...base, [f.key]: v })} /></td>
+                  <td className="num"><LeverInput field={f.key} label={`${f.label}, stretch`} v={stretch[f.key] as number | boolean} kind={f.kind} onChange={(v) => setStretch({ ...stretch, [f.key]: v })} /></td>
                 </tr>
               ))}
             </tbody>
           </table>
           <div className="flex flex-col gap-3 text-sm">
             <label className="field"><span>Spread of payment delays (lognormal sigma)</span>
-              <input type="number" step={0.1} min={0} className="input" value={unc.sigma} onChange={(e) => setUnc({ ...unc, sigma: Number(e.target.value) })} /></label>
+              <input type="number" step={0.1} min={0} max={1.5} className="input" value={unc.sigma} onChange={(e) => setUnc({ ...unc, sigma: Number(e.target.value) })} /></label>
             <label className="field"><span>Days from confirmation to invoice</span>
-              <input type="number" min={0} className="input" value={unc.invoice_lag_days} onChange={(e) => setUnc({ ...unc, invoice_lag_days: Number(e.target.value) })} /></label>
+              <input type="number" min={0} max={30} className="input" value={unc.invoice_lag_days} onChange={(e) => setUnc({ ...unc, invoice_lag_days: Number(e.target.value) })} /></label>
             <label className="field"><span>Which late deals decline deposit terms (optional pilot)</span>
               <select className="input" value={unc.rejection_bias} onChange={(e) => setUnc({ ...unc, rejection_bias: e.target.value as Uncertainty["rejection_bias"] })}>
                 <option value="random">A random mix</option><option value="slow_payers">The slowest payers</option><option value="high_value">The biggest sponsors</option>
               </select></label>
             <label className="field"><span>Chance a confirmed deal later withdraws (%)</span>
               <input type="number" min={0} max={100} className="input" value={Math.round(unc.withdrawal_rate * 100)} onChange={(e) => setUnc({ ...unc, withdrawal_rate: Number(e.target.value) / 100 })} /></label>
+            <label className="field"><span>Signing deadline, days before the festival (delivery lead time)</span>
+              <input type="number" min={0} max={30} className="input" value={unc.signing_deadline_days} onChange={(e) => setUnc({ ...unc, signing_deadline_days: Number(e.target.value) })} /></label>
+            <label className="flex items-center gap-2"><input type="checkbox" className="h-4 w-4" checked={includeApp} onChange={(e) => setIncludeApp(e.target.checked)} />
+              <span>Recalibrate on data including app edits (default: original 2025 dataset only)</span></label>
             <label className="field"><span>Hours per worked opportunity</span>
-              <input type="number" min={0} step={0.5} className="input" value={eff.hours_per_worked_opportunity} onChange={(e) => setEff({ ...eff, hours_per_worked_opportunity: Number(e.target.value) })} /></label>
+              <input type="number" min={0} max={40} step={0.5} className="input" value={eff.hours_per_worked_opportunity} onChange={(e) => setEff({ ...eff, hours_per_worked_opportunity: Number(e.target.value) })} /></label>
             <label className="field"><span>Hours per prospect screened</span>
-              <input type="number" min={0} step={0.25} className="input" value={eff.hours_per_prospect} onChange={(e) => setEff({ ...eff, hours_per_prospect: Number(e.target.value) })} /></label>
+              <input type="number" min={0} max={40} step={0.25} className="input" value={eff.hours_per_prospect} onChange={(e) => setEff({ ...eff, hours_per_prospect: Number(e.target.value) })} /></label>
             <label className="field"><span>Hours per invoice chased</span>
-              <input type="number" min={0} step={0.5} className="input" value={eff.hours_per_cash_deal_collection} onChange={(e) => setEff({ ...eff, hours_per_cash_deal_collection: Number(e.target.value) })} /></label>
+              <input type="number" min={0} max={40} step={0.5} className="input" value={eff.hours_per_cash_deal_collection} onChange={(e) => setEff({ ...eff, hours_per_cash_deal_collection: Number(e.target.value) })} /></label>
             <p className="text-xs text-muted">
               Programme hours when a strategy is on: {Object.entries(eff.programme).map(([k, v]) => `${k} ${v.setup ? `${v.setup}h setup` : ""}${v.setup && v.weekly ? " + " : ""}${v.weekly ? `${v.weekly}h/week` : ""}`).join(", ")}. Team capacity ({hrs(eff.team_capacity_per_week)}/week) comes from Budget &amp; team.
             </p>
             <div className="mt-1 flex flex-wrap gap-2">
               <button type="button" className="btn btn-primary" disabled={busy}
-                onClick={() => run({ base, stretch, uncertainty: unc, effort: { hours_per_worked_opportunity: eff.hours_per_worked_opportunity, hours_per_prospect: eff.hours_per_prospect, hours_per_cash_deal_collection: eff.hours_per_cash_deal_collection } })}>
-                {busy ? "Running…" : "Run forecast"}</button>
-              <button type="button" className="btn" disabled={busy} onClick={() => run({})}>Restore defaults</button>
+                onClick={saveAndRun}>
+                {busy ? "Running…" : "Save and run"}</button>
+              <button type="button" className="btn" disabled={busy} onClick={() => run({ reset: true })}>Restore defaults</button>
             </div>
             {err && <p role="alert" className="text-brick">{err}</p>}
+            {problems.length > 0 && <ul className="list-disc pl-5 text-sm text-brick">{problems.map((p) => <li key={p}>{p}</li>)}</ul>}
             <ul className="mt-2 list-disc pl-5 text-xs text-muted">
               {Object.entries(data.assumptions).map(([k, v]) => <li key={k}><span className="font-medium">{k.replaceAll("_", " ")}:</span> {String(v)}</li>)}
             </ul>

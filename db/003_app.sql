@@ -142,9 +142,10 @@ END $$;
 -- Rules: invoice only a deal confirmed on the issue date; total invoiced <= confirmed value; no payment
 -- before the invoice was issued, on a void invoice, or beyond the open balance. Row locks serialise
 -- concurrent submissions so two payments cannot both pass the balance check.
+DROP FUNCTION IF EXISTS app_create_invoice(text, bigint, date, date, text, text, text);
 CREATE OR REPLACE FUNCTION app_create_invoice(
   p_opportunity_id text, p_amount bigint, p_issued date, p_due date, p_terms text DEFAULT NULL,
-  p_source text DEFAULT 'app', p_actor text DEFAULT 'user'
+  p_source text DEFAULT 'app', p_actor text DEFAULT 'user', p_promised date DEFAULT NULL
 ) RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE o record; already bigint; i invoices;
 BEGIN
@@ -155,13 +156,61 @@ BEGIN
   IF o.support_type <> 'cash' THEN RAISE EXCEPTION 'In-kind partnerships are not invoiced for cash'; END IF;
   IF p_amount IS NULL OR p_amount <= 0 THEN RAISE EXCEPTION 'Invoice amount must be positive'; END IF;
   IF p_due < p_issued THEN RAISE EXCEPTION 'Due date (%) is before the issue date (%)', p_due, p_issued; END IF;
+  IF p_promised IS NOT NULL AND p_promised < p_issued THEN
+    RAISE EXCEPTION 'Promised pay date (%) is before the issue date (%)', p_promised, p_issued; END IF;
   SELECT coalesce(sum(amount_inr),0) INTO already FROM invoices WHERE opportunity_id = p_opportunity_id AND status <> 'void';
   IF already + p_amount > o.confirmed_value_inr THEN
     RAISE EXCEPTION 'Invoices (%) would exceed confirmed value (%)', already + p_amount, o.confirmed_value_inr; END IF;
-  INSERT INTO invoices(opportunity_id, amount_inr, issued_at, due_at, terms, source)
-  VALUES (p_opportunity_id, p_amount, app_ts(p_issued), cf_eod(p_due), p_terms, p_source) RETURNING * INTO i;
+  INSERT INTO invoices(opportunity_id, amount_inr, issued_at, due_at, terms, source, promised_pay_date)
+  VALUES (p_opportunity_id, p_amount, app_ts(p_issued), cf_eod(p_due), p_terms, p_source, p_promised) RETURNING * INTO i;
   PERFORM app_log(p_actor, 'create_invoice', 'invoice', i.invoice_id::text, to_jsonb(i));
   RETURN to_jsonb(i);
+END $$;
+
+-- Record (or change) the pay date a sponsor committed to.
+CREATE OR REPLACE FUNCTION app_set_invoice_promise(p_invoice_id bigint, p_promised date, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE i invoices;
+BEGIN
+  SELECT * INTO i FROM invoices WHERE invoice_id = p_invoice_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Invoice % not found', p_invoice_id; END IF;
+  IF i.status = 'void' THEN RAISE EXCEPTION 'Invoice % is void', p_invoice_id; END IF;
+  IF p_promised IS NOT NULL AND p_promised < (i.issued_at AT TIME ZONE 'Asia/Kolkata')::date THEN
+    RAISE EXCEPTION 'Promised pay date (%) is before the issue date', p_promised; END IF;
+  UPDATE invoices SET promised_pay_date = p_promised WHERE invoice_id = p_invoice_id RETURNING * INTO i;
+  PERFORM app_log(p_actor, 'set_invoice_promise', 'invoice', p_invoice_id::text, jsonb_build_object('promised_pay_date', p_promised));
+  RETURN to_jsonb(i);
+END $$;
+
+-- Set the package a deal is being sold against (NULL = infer from its value).
+CREATE OR REPLACE FUNCTION app_set_opportunity_tier(p_opportunity_id text, p_tier_id text, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE o opportunities;
+BEGIN
+  IF p_tier_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM packages WHERE tier_id = p_tier_id) THEN
+    RAISE EXCEPTION 'Unknown package tier %', p_tier_id; END IF;
+  UPDATE opportunities SET proposed_tier = p_tier_id WHERE opportunity_id = p_opportunity_id RETURNING * INTO o;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Opportunity % not found', p_opportunity_id; END IF;
+  PERFORM app_log(p_actor, 'set_opportunity_tier', 'opportunity', p_opportunity_id, jsonb_build_object('tier', p_tier_id));
+  RETURN to_jsonb(o);
+END $$;
+
+-- Save the Plan page's forecast settings (validated by the app before saving). NULL clears them.
+CREATE OR REPLACE FUNCTION app_save_plan_settings(p_params jsonb, p_actor text DEFAULT 'user')
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE r plan_settings;
+BEGIN
+  IF p_params IS NULL THEN
+    DELETE FROM plan_settings;
+    PERFORM app_log(p_actor, 'clear_plan_settings', 'plan_settings', '1', NULL);
+    RETURN jsonb_build_object('cleared', true);
+  END IF;
+  IF jsonb_typeof(p_params) <> 'object' THEN RAISE EXCEPTION 'Plan settings must be a JSON object'; END IF;
+  INSERT INTO plan_settings(id, params, updated_at, updated_by) VALUES (1, p_params, now(), p_actor)
+  ON CONFLICT (id) DO UPDATE SET params = EXCLUDED.params, updated_at = now(), updated_by = EXCLUDED.updated_by
+  RETURNING * INTO r;
+  PERFORM app_log(p_actor, 'save_plan_settings', 'plan_settings', '1', p_params);
+  RETURN to_jsonb(r);
 END $$;
 
 CREATE OR REPLACE FUNCTION app_record_payment(
@@ -297,6 +346,13 @@ END $$;
 -- Planning defaults (assumptions, not source data). Called by the seed and by reset.
 CREATE OR REPLACE FUNCTION seed_plan_defaults() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
+  -- Planned festival's 34 packages (list value Rs 30.5L). Premium prices are an optional, untested experiment.
+  INSERT INTO packages(tier_id, label, capacity, price_inr, premium_price_inr, sort_order) VALUES
+    ('title','Title',1,200000,250000,1), ('associate','Associate',1,150000,175000,2),
+    ('major','Major partnership',6,125000,NULL,3), ('flagship','Flagship event',8,100000,NULL,4),
+    ('event','Regular event',10,75000,NULL,5), ('stall','Activation stall',8,50000,NULL,6)
+  ON CONFLICT (tier_id) DO UPDATE SET label=EXCLUDED.label, capacity=EXCLUDED.capacity, price_inr=EXCLUDED.price_inr,
+    premium_price_inr=EXCLUDED.premium_price_inr, sort_order=EXCLUDED.sort_order;
   DELETE FROM team_allocations; DELETE FROM budget_lines; DELETE FROM strategies;
   INSERT INTO strategies VALUES
     ('S1', 'Qualified-to-proposal conversion', 'Open a deal within 4 days of qualification; recover qualified brands left without one', 1),
@@ -341,8 +397,11 @@ BEGIN
     'qualification_versions', (SELECT count(*) FROM qualification_history WHERE source <> 'historical'),
     'campaigns', (SELECT count(*) FROM sponsor_campaigns WHERE source <> 'historical'),
     'team_members', (SELECT count(*) FROM team WHERE source <> 'historical'),
-    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices), 'payments', (SELECT count(*) FROM payments));
-  DELETE FROM payments; DELETE FROM invoices; DELETE FROM tasks;
+    'tasks', (SELECT count(*) FROM tasks), 'invoices', (SELECT count(*) FROM invoices), 'payments', (SELECT count(*) FROM payments),
+    'deal_tiers_set', (SELECT count(*) FROM opportunities WHERE proposed_tier IS NOT NULL),
+    'saved_plan_settings', (SELECT count(*) FROM plan_settings));
+  DELETE FROM payments; DELETE FROM invoices; DELETE FROM tasks; DELETE FROM plan_settings;
+  UPDATE opportunities SET proposed_tier = NULL WHERE proposed_tier IS NOT NULL;
   DELETE FROM opportunity_history WHERE source <> 'historical';
   DELETE FROM opportunities WHERE source <> 'historical';
   DELETE FROM qualification_history WHERE source <> 'historical';

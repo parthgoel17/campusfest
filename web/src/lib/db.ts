@@ -22,10 +22,11 @@ if (process.env.NODE_ENV !== "production") globalForSql.sql = sql;
 const READ_FNS = new Set([
   "kpis", "funnel", "campaign_performance", "follow_up_effect", "pipeline", "unworked_qualified",
   "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage", "resource_summary", "forecast_calibration",
+  "package_fill", "plan_settings_get", "packages_list",
 ]);
 
 /** Call a whitelisted read function: SELECT fn($1, $2, ...) and return its jsonb result. */
-export async function readFn<T = unknown>(name: string, ...args: (string | number | null)[]): Promise<T> {
+export async function readFn<T = unknown>(name: string, ...args: (string | number | boolean | null)[]): Promise<T> {
   if (!READ_FNS.has(name)) throw new Error(`Unknown metric function ${name}`);
   const bad = args.findIndex((a) => a === undefined);
   if (bad >= 0) throw new Error(`readFn(${name}): argument ${bad + 1} is undefined. Open /api/health to check the database setup.`);
@@ -38,6 +39,7 @@ const WRITE_FNS = new Set([
   "app_set_opportunity_stage", "app_create_opportunity", "app_set_qualification", "app_create_task",
   "app_update_task", "app_set_campaign_plan", "app_create_invoice", "app_record_payment", "app_reset_to_source",
   "app_void_invoice", "app_create_campaign", "app_upsert_budget_line", "app_set_team_member", "app_set_allocation",
+  "app_set_invoice_promise", "app_set_opportunity_tier", "app_save_plan_settings",
 ]);
 
 /** Call a whitelisted write function with named arguments (Postgres `p_name => $n` syntax). */

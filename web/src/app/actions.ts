@@ -28,6 +28,14 @@ export async function setStage(_: unknown, fd: FormData) {
   });
 }
 
+export async function setTier(_: unknown, fd: FormData) {
+  return run("app_set_opportunity_tier", { opportunity_id: s(fd.get("opportunity_id")), tier_id: s(fd.get("tier_id")) ?? null, actor: "user" });
+}
+
+export async function setInvoicePromise(_: unknown, fd: FormData) {
+  return run("app_set_invoice_promise", { invoice_id: n(fd.get("invoice_id")), promised: s(fd.get("promised")) ?? null, actor: "user" });
+}
+
 export async function createOpportunity(_: unknown, fd: FormData) {
   return run("app_create_opportunity", {
     brand_id: s(fd.get("brand_id")), sponsor_campaign_id: s(fd.get("sponsor_campaign_id")),
@@ -66,7 +74,7 @@ export async function setCampaignPlan(_: unknown, fd: FormData) {
 export async function createInvoice(_: unknown, fd: FormData) {
   return run("app_create_invoice", {
     opportunity_id: s(fd.get("opportunity_id")), amount: n(fd.get("amount")), issued: s(fd.get("issued")),
-    due: s(fd.get("due")), terms: s(fd.get("terms")), source: "app", actor: "user",
+    due: s(fd.get("due")), terms: s(fd.get("terms")), source: "app", actor: "user", promised: s(fd.get("promised")),
   });
 }
 

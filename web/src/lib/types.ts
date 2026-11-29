@@ -60,6 +60,12 @@ export type CashSummary = {
   receipts_on_unconfirmed_deals: { opportunity_id: string; opportunity_name: string; stage: string; received_inr: number }[];
   deals: { opportunity_id: string; opportunity_name: string; confirmed_value_inr: number; invoiced_inr: number;
            collected_before_festival_inr: number; collected_total_inr: number; confirmed_at: string }[];
+  collection_timing: {
+    invoices: number; paid_in_full: number; open: number;
+    median_confirm_to_invoice_days: number | null; median_invoice_to_payment_days_paid_only: number | null;
+    median_days_to_pay_counting_open: number | null; median_open_invoice_age_days: number | null; oldest_open_invoice_age_days: number | null;
+    with_promised_pay_date: number; share_with_promised_pay_date: number | null; missed_promises: number; note: string;
+  };
 };
 
 export type Resources = {

@@ -28,6 +28,13 @@ CREATE OR REPLACE FUNCTION qual_asof(p date) RETURNS SETOF qualification_history
   ORDER BY brand_id, effective_at DESC, history_id DESC
 $$;
 
+-- Same as qual_asof / opps_asof, optionally restricted to the supplied dataset (ignores app edits).
+CREATE OR REPLACE FUNCTION qual_asof_src(p date, p_historical_only boolean) RETURNS SETOF qualification_history LANGUAGE sql STABLE AS $$
+  SELECT DISTINCT ON (brand_id) * FROM qualification_history
+  WHERE effective_at < cf_cutoff(p) AND (NOT p_historical_only OR source = 'historical')
+  ORDER BY brand_id, effective_at DESC, history_id DESC
+$$;
+
 CREATE OR REPLACE FUNCTION opps_asof(p date) RETURNS TABLE (
   opportunity_id text, opportunity_name text, brand_id text, sponsor_campaign_id text, support_type text,
   primary_contact_id text, created_at timestamptz, stage text, proposed_value_inr bigint,
@@ -41,6 +48,21 @@ CREATE OR REPLACE FUNCTION opps_asof(p date) RETURNS TABLE (
         WHERE h.effective_at < cf_cutoff(p)
         ORDER BY h.opportunity_id, h.effective_at DESC, h.history_id DESC) l USING (opportunity_id)
   WHERE o.created_at < cf_cutoff(p)
+$$;
+
+CREATE OR REPLACE FUNCTION opps_asof_src(p date, p_historical_only boolean) RETURNS TABLE (
+  opportunity_id text, opportunity_name text, brand_id text, sponsor_campaign_id text, support_type text,
+  primary_contact_id text, created_at timestamptz, stage text, proposed_value_inr bigint,
+  confirmed_value_inr bigint, owner_id text, stage_since timestamptz, version_source text
+) LANGUAGE sql STABLE AS $$
+  SELECT o.opportunity_id, o.opportunity_name, o.brand_id, o.sponsor_campaign_id, o.support_type,
+         o.primary_contact_id, o.created_at, l.stage, l.proposed_value_inr, l.confirmed_value_inr,
+         l.owner_id, l.effective_at, l.source
+  FROM opportunities o
+  JOIN (SELECT DISTINCT ON (h.opportunity_id) h.* FROM opportunity_history h
+        WHERE h.effective_at < cf_cutoff(p) AND (NOT p_historical_only OR h.source = 'historical')
+        ORDER BY h.opportunity_id, h.effective_at DESC, h.history_id DESC) l USING (opportunity_id)
+  WHERE o.created_at < cf_cutoff(p) AND (NOT p_historical_only OR o.source = 'historical')
 $$;
 
 CREATE OR REPLACE FUNCTION target_asof(p date) RETURNS SETOF targets LANGUAGE sql STABLE AS $$
@@ -342,7 +364,32 @@ SELECT jsonb_build_object(
   'any_payment_records', EXISTS(SELECT 1 FROM pm),
   'receipts_on_unconfirmed_deals', (SELECT coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb) FROM receipts_on_unconfirmed r),
   'note', 'Historical source has no invoices or receipts. Collected figures count only receipts dated on or before the snapshot; the objective counts receipts before the festival opened. Each receipt is labelled recorded (app) or simulated (demo).',
-  'deals', (SELECT coalesce(jsonb_agg(to_jsonb(per_deal) ORDER BY confirmed_at), '[]'::jsonb) FROM per_deal)
+  'deals', (SELECT coalesce(jsonb_agg(to_jsonb(per_deal) ORDER BY confirmed_at), '[]'::jsonb) FROM per_deal),
+  'collection_timing', (
+    WITH t AS (
+      SELECT inv.invoice_id, inv.amount_inr, inv.paid, inv.promised_pay_date,
+        days_between(inv.issued_at, coalesce(pd.confirmed_at, inv.issued_at)) * -1 AS confirm_to_invoice_days,
+        CASE WHEN inv.paid >= inv.amount_inr THEN
+          days_between((SELECT max(pm.received_at) FROM pm WHERE pm.invoice_id = inv.invoice_id), inv.issued_at) * -1 END AS days_to_pay,
+        days_between(cf_cutoff(p), inv.issued_at) * -1 AS age_days,
+        (SELECT max(pm.received_at) FROM pm WHERE pm.invoice_id = inv.invoice_id) AS last_paid_at
+      FROM inv LEFT JOIN per_deal pd USING (opportunity_id))
+    SELECT jsonb_build_object(
+      'invoices', count(*),
+      'paid_in_full', count(days_to_pay),
+      'open', count(*) FILTER (WHERE days_to_pay IS NULL),
+      'median_confirm_to_invoice_days', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY confirm_to_invoice_days))::numeric, 1),
+      'median_invoice_to_payment_days_paid_only', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY days_to_pay))::numeric, 1),
+      -- Counting open invoices at their current age avoids the bias of measuring only invoices already paid.
+      'median_days_to_pay_counting_open', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY coalesce(days_to_pay, age_days)))::numeric, 1),
+      'median_open_invoice_age_days', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY age_days) FILTER (WHERE days_to_pay IS NULL))::numeric, 1),
+      'oldest_open_invoice_age_days', round(max(age_days) FILTER (WHERE days_to_pay IS NULL)::numeric, 1),
+      'with_promised_pay_date', count(promised_pay_date),
+      'share_with_promised_pay_date', round(count(promised_pay_date)::numeric / nullif(count(*),0), 3),
+      'missed_promises', count(*) FILTER (WHERE promised_pay_date IS NOT NULL AND cf_cutoff(promised_pay_date) <= cf_cutoff(p)
+                                              AND (days_to_pay IS NULL OR last_paid_at >= cf_cutoff(promised_pay_date))),
+      'note', 'Days are measured as of the snapshot. Open invoices count at their current age, which understates their final time to pay.')
+    FROM t)
 )
 $$;
 
@@ -406,7 +453,10 @@ $$;
 -- Everything the forecast engine learns from the data, computed live so changed data recalibrates it.
 -- Days are relative to the festival opening (negative = before). Warm channels only: cold outreach
 -- produced no surviving deal and is modelled as a capped experiment, not a revenue source.
-CREATE OR REPLACE FUNCTION forecast_calibration() RETURNS jsonb LANGUAGE sql STABLE AS $$
+-- Calibration for the forecast. By default it reads ONLY the supplied 2025 dataset, so edits made in the app
+-- cannot move the benchmark; p_include_app => true recalibrates on the data including app edits.
+DROP FUNCTION IF EXISTS forecast_calibration();
+CREATE OR REPLACE FUNCTION forecast_calibration(p_include_app boolean DEFAULT false) RETURNS jsonb LANGUAGE sql STABLE AS $$
 WITH fest AS (SELECT event_starts_at AS f FROM event LIMIT 1),
 d_end AS (SELECT default_as_of() AS p),
 warm_first AS (
@@ -414,9 +464,11 @@ warm_first AS (
          (array_agg(c.channel ORDER BY i.occurred_at))[1] AS channel
   FROM interactions i JOIN sponsor_campaigns c USING (sponsor_campaign_id)
   WHERE c.channel IN ('introduction','web_inbound') AND i.event_type IN ('introduction_received','web_inbound')
+    AND (p_include_app OR (i.source = 'historical' AND c.source = 'historical'))
   GROUP BY i.brand_id),
-q AS (SELECT * FROM qual_asof((SELECT p FROM d_end))),
-o AS (SELECT o.* FROM opps_asof((SELECT p FROM d_end)) o JOIN sponsor_campaigns c USING (sponsor_campaign_id)
+q AS (SELECT * FROM qual_asof_src((SELECT p FROM d_end), NOT p_include_app)),
+oall AS (SELECT * FROM opps_asof_src((SELECT p FROM d_end), NOT p_include_app)),
+o AS (SELECT o.* FROM oall o JOIN sponsor_campaigns c USING (sponsor_campaign_id)
       WHERE c.channel IN ('introduction','web_inbound')),
 brand AS (
   SELECT w.brand_id, w.channel, days_between((SELECT f FROM fest), w.t) AS d,
@@ -429,12 +481,14 @@ win_cutoff AS (SELECT max(d) AS d FROM brand WHERE cash_win),
 inwin AS (SELECT b.* FROM brand b, win_cutoff wc WHERE b.d <= wc.d),
 won AS (  -- timing of each surviving cash win
   SELECT b.brand_id, b.d AS touch_d,
-    (SELECT days_between((SELECT f FROM fest), min(h.effective_at)) FROM qualification_history h WHERE h.brand_id=b.brand_id AND h.qualification_status='qualified') AS qual_d,
+    (SELECT days_between((SELECT f FROM fest), min(h.effective_at)) FROM qualification_history h WHERE h.brand_id=b.brand_id AND h.qualification_status='qualified'
+       AND (p_include_app OR h.source = 'historical')) AS qual_d,
     (SELECT days_between((SELECT f FROM fest), min(op.created_at)) FROM o op WHERE op.brand_id=b.brand_id) AS opp_d,
     (SELECT days_between((SELECT f FROM fest), min(h.effective_at)) FROM opportunity_history h JOIN o op USING (opportunity_id)
-       WHERE op.brand_id=b.brand_id AND op.support_type='cash' AND op.stage='partner_confirmed' AND h.stage='partner_confirmed') AS conf_d
+       WHERE op.brand_id=b.brand_id AND op.support_type='cash' AND op.stage='partner_confirmed' AND h.stage='partner_confirmed'
+         AND (p_include_app OR h.source = 'historical')) AS conf_d
   FROM brand b WHERE b.cash_win),
-cashv AS (SELECT confirmed_value_inr AS v FROM opps_asof((SELECT p FROM d_end)) WHERE stage='partner_confirmed' AND support_type='cash'),
+cashv AS (SELECT confirmed_value_inr AS v FROM oall WHERE stage='partner_confirmed' AND support_type='cash'),
 ch AS (
   SELECT channel,
     jsonb_build_object(
@@ -449,6 +503,7 @@ ch AS (
     ) AS j
   FROM (SELECT DISTINCT channel FROM brand) x)
 SELECT jsonb_build_object(
+  'calibration_mode', CASE WHEN p_include_app THEN 'including app edits' ELSE 'original 2025 dataset' END,
   'festival_starts_at', (SELECT f FROM fest),
   'history_start_day', days_between((SELECT f FROM fest), (SELECT history_start::timestamp AT TIME ZONE 'Asia/Kolkata' FROM event LIMIT 1)),
   'channels', (SELECT jsonb_object_agg(channel, j) FROM ch),
@@ -466,8 +521,82 @@ SELECT jsonb_build_object(
      'warm_cash_deals', (SELECT count(*) FROM brand WHERE cash_win),
      'confirmation_days', (SELECT jsonb_agg(conf_d ORDER BY conf_d) FROM won),
      'cash_wins', (SELECT jsonb_agg(jsonb_build_object('opportunity_id', op.opportunity_id, 'confirmed_day', days_between((SELECT f FROM fest),
-                     (SELECT min(h.effective_at) FROM opportunity_history h WHERE h.opportunity_id=op.opportunity_id AND h.stage='partner_confirmed')),
+                     (SELECT min(h.effective_at) FROM opportunity_history h WHERE h.opportunity_id=op.opportunity_id AND h.stage='partner_confirmed'
+                       AND (p_include_app OR h.source = 'historical'))),
                      'value_inr', op.confirmed_value_inr) ORDER BY op.opportunity_id)
-                   FROM opps_asof((SELECT p FROM d_end)) op WHERE op.stage='partner_confirmed' AND op.support_type='cash'))
+                   FROM oall op WHERE op.stage='partner_confirmed' AND op.support_type='cash'))
 )
+$$;
+
+
+-- ---------------------------------------------------------------- package fill (Slide 3 rule)
+-- Expected fill per tier = (confirmed cash deals in the tier + sum of each open deal's chance of closing) / capacity.
+-- A deal's tier is the one set on it, else the most expensive package its value covers (confirmed value, else proposed).
+-- Chance of closing: of cash deals in the same channel group that had reached the deal's stage and had CLOSED by the
+-- snapshot, the share confirmed, smoothed as (won + 1) / (closed + 2). Only outcomes known at the snapshot are used.
+CREATE OR REPLACE FUNCTION package_fill(p date) RETURNS jsonb LANGUAGE sql STABLE AS $$
+WITH pk AS (SELECT * FROM packages),
+oo AS (
+  SELECT o.*, channel_group(c.channel) AS grp, op.proposed_tier,
+    coalesce(op.proposed_tier, (SELECT tier_id FROM pk WHERE pk.price_inr <= coalesce(nullif(o.confirmed_value_inr,0), o.proposed_value_inr)
+                                ORDER BY pk.price_inr DESC LIMIT 1)) AS tier,
+    (op.proposed_tier IS NULL) AS inferred
+  FROM opps_asof(p) o JOIN opportunities op USING (opportunity_id) LEFT JOIN sponsor_campaigns c ON c.sponsor_campaign_id = o.sponsor_campaign_id
+  WHERE o.support_type = 'cash'),
+reached AS (SELECT DISTINCT h.opportunity_id, h.stage FROM opportunity_history h WHERE h.effective_at < cf_cutoff(p)),
+closed AS (SELECT oo.opportunity_id, oo.grp, (oo.stage = 'partner_confirmed') AS won FROM oo WHERE oo.stage IN ('partner_confirmed','lost','withdrawn')),
+rates AS (
+  SELECT c.grp, r.stage, count(*) AS closed_n, count(*) FILTER (WHERE c.won) AS won_n,
+         (count(*) FILTER (WHERE c.won) + 1)::numeric / (count(*) + 2) AS p_close
+  FROM closed c JOIN reached r USING (opportunity_id)
+  WHERE r.stage IN ('prospecting','contacted','proposal_sent','negotiating') GROUP BY 1,2),
+open_deals AS (
+  SELECT oo.*, coalesce(r.p_close, 0.5) AS p_close, coalesce(r.closed_n, 0) AS basis_n
+  FROM oo LEFT JOIN rates r ON r.grp = oo.grp AND r.stage = oo.stage
+  WHERE oo.stage IN ('prospecting','contacted','proposal_sent','negotiating')),
+per_tier AS (
+  SELECT pk.tier_id, pk.label, pk.capacity, pk.price_inr, pk.sort_order,
+    (SELECT count(*) FROM oo WHERE oo.tier = pk.tier_id AND oo.stage = 'partner_confirmed') AS confirmed,
+    (SELECT coalesce(sum(p_close),0) FROM open_deals d WHERE d.tier = pk.tier_id) AS expected_pipeline,
+    (SELECT count(*) FROM open_deals d WHERE d.tier = pk.tier_id) AS open_deals
+  FROM pk)
+SELECT jsonb_build_object(
+  'as_of', to_char(p,'YYYY-MM-DD'),
+  'tiers', (SELECT jsonb_agg(jsonb_build_object(
+      'tier_id', tier_id, 'label', label, 'capacity', capacity, 'price_inr', price_inr,
+      'confirmed', confirmed, 'open_deals', open_deals, 'expected_pipeline', round(expected_pipeline, 2),
+      'remaining_slots', greatest(capacity - confirmed, 0),
+      'expected_fill', CASE WHEN capacity > 0 THEN round((confirmed + expected_pipeline) / capacity, 3) END,
+      'status', CASE WHEN confirmed >= capacity THEN 'sold_out'
+                     WHEN capacity > 0 AND (confirmed + expected_pipeline) / capacity >= 0.9 THEN 'over_90'
+                     WHEN capacity > 0 AND (confirmed + expected_pipeline) / capacity >= 0.7 THEN 'from_70_to_90'
+                     ELSE 'under_70' END,
+      'action', CASE WHEN confirmed >= capacity THEN 'Sold out: offer another available tier or waitlist the sponsor'
+                     WHEN capacity > 0 AND (confirmed + expected_pipeline) / capacity >= 0.9 THEN 'Prioritise sponsors likely to pay early; prepare alternatives'
+                     WHEN capacity > 0 AND (confirmed + expected_pipeline) / capacity >= 0.7 THEN 'Match sponsor budgets to this tier carefully'
+                     ELSE 'Keep selling standard packages' END,
+      'over_capacity', confirmed > capacity
+    ) ORDER BY sort_order) FROM per_tier),
+  'total', jsonb_build_object('capacity', (SELECT sum(capacity) FROM pk), 'confirmed', (SELECT sum(confirmed) FROM per_tier),
+      'expected', round((SELECT sum(confirmed + expected_pipeline) FROM per_tier), 2)),
+  'deals_with_tier_set', (SELECT count(*) FROM oo WHERE NOT inferred),
+  'deals_with_tier_inferred', (SELECT count(*) FROM oo WHERE inferred AND tier IS NOT NULL),
+  'deals_below_cheapest_package', (SELECT count(*) FROM oo WHERE tier IS NULL),
+  'confirmed_in_kind', (SELECT count(*) FROM opps_asof(p) WHERE support_type = 'in_kind' AND stage = 'partner_confirmed'),
+  'deals', (SELECT coalesce(jsonb_agg(jsonb_build_object('opportunity_id', oo.opportunity_id, 'tier', oo.tier, 'tier_set', NOT oo.inferred,
+              'stage', oo.stage, 'p_close', (SELECT round(d.p_close, 3) FROM open_deals d WHERE d.opportunity_id = oo.opportunity_id))
+              ORDER BY oo.opportunity_id), '[]'::jsonb) FROM oo WHERE oo.stage NOT IN ('lost','withdrawn')),
+  'close_rates', (SELECT coalesce(jsonb_agg(jsonb_build_object('channel_group', grp, 'stage', stage, 'closed', closed_n, 'won', won_n,
+                    'p_close', round(p_close, 3)) ORDER BY grp, stage), '[]'::jsonb) FROM rates),
+  'note', 'Expected fill is a forecast, not a reservation: a tier can be expected full while slots are still unsigned. Tiers are inferred from deal values when not set. Close rates use only deals closed by the snapshot; with none closed a stage counts 50%. In-kind deals take no package, except up to 2 unsold stalls by policy.'
+)
+$$;
+
+CREATE OR REPLACE FUNCTION plan_settings_get() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce((SELECT jsonb_build_object('params', params, 'updated_at', updated_at, 'updated_by', updated_by) FROM plan_settings WHERE id = 1),
+                  'null'::jsonb)
+$$;
+
+CREATE OR REPLACE FUNCTION packages_list() RETURNS jsonb LANGUAGE sql STABLE AS $$
+  SELECT coalesce(jsonb_agg(to_jsonb(p) ORDER BY sort_order), '[]'::jsonb) FROM packages p
 $$;

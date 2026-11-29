@@ -9,7 +9,7 @@ export async function GET() {
   const out: Record<string, unknown> = {
     env: {
       DATABASE_URL_set: Boolean(url),
-      DATABASE_URL_host: url ? url.replace(/^.*@/, "").replace(/\/.*$/, "") : null,
+      // Port only: 5432 is the session pooler this app needs (6543, the transaction pooler, breaks parameterised queries).
       DATABASE_URL_port: url.match(/:(\d+)\//)?.[1] ?? null,
       GEMINI_API_KEY_set: Boolean(process.env.GEMINI_API_KEY),
       APP_PASSCODE_set: Boolean(process.env.APP_PASSCODE),
@@ -18,7 +18,7 @@ export async function GET() {
   const step = async (name: string, f: () => Promise<unknown>) => {
     try { out[name] = await f(); } catch (e) { out[name] = { error: e instanceof Error ? e.message : String(e) }; }
   };
-  await step("connection", async () => (await sql`SELECT current_user, current_setting('TimeZone') AS tz, version()`)[0]);
+  await step("connection", async () => (await sql`SELECT current_setting('TimeZone') AS tz`)[0]);
   await step("event", async () => (await sql`SELECT event_name, history_start::text, history_end::text, event_starts_at::text FROM event`));
   await step("row_counts", async () => (await sql`SELECT
       (SELECT count(*) FROM brands) AS brands, (SELECT count(*) FROM interactions) AS interactions,
@@ -37,6 +37,14 @@ export async function GET() {
   await step("parameterised_function", async () => {
     const r = await withTimeout(sql.unsafe("SELECT kpis($1) AS v", ["2025-04-20"] as never[]));
     return { confirmed_partnerships: (r[0].v as Record<string, unknown>).confirmed_partnerships };
+  });
+  // Confirms the latest setup SQL has run (forecast calibration, packages, team of 6).
+  await step("plan_setup", async () => {
+    const r = await withTimeout(sql`SELECT (forecast_calibration()->'historical'->>'cash_deals')::int AS calibration_cash_deals,
+      (SELECT count(*) FROM packages)::int AS package_tiers, (SELECT coalesce(sum(capacity),0) FROM packages)::int AS packages,
+      (SELECT coalesce(sum(hours_per_week),0) FROM team)::int AS team_hours_per_week,
+      (SELECT count(*) FROM plan_settings)::int AS saved_plan_settings`);
+    return { ...r[0], expected: "20 cash deals, 6 tiers, 34 packages, 60 team-hours" };
   });
   const ok = !Object.values(out).some((v) => v && typeof v === "object" && "error" in (v as object));
   return NextResponse.json({ ok, ...out }, { status: ok ? 200 : 500 });

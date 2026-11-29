@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import { ActionDialog, Field } from "./ui";
 import {
   createCampaign, createInvoice, createOpportunity, createTask, recordPayment, resetToSource, setAllocations,
-  setCampaignPlan, setQualification, setStage, setTeamMember, updateTask, upsertBudgetLine, voidInvoice,
+  setCampaignPlan, setInvoicePromise, setQualification, setStage, setTeamMember, setTier, updateTask, upsertBudgetLine, voidInvoice,
 } from "@/app/actions";
 import { STAGES, stageLabel, addDays } from "@/lib/format";
 
@@ -151,7 +151,36 @@ export function InvoiceDialog({ deal, asOf }: { deal: { opportunity_id: string; 
         </Field>
         <Field label="Issued"><input name="issued" type="date" defaultValue={asOf} className="input" required /></Field>
         <Field label="Due"><input name="due" type="date" defaultValue={addDays(asOf, 7)} className="input" required /></Field>
+        <Field label="Sponsor's promised pay date (optional)"><input name="promised" type="date" className="input" /></Field>
       </div>
+      <p className="text-sm text-muted">A promised date lets the Cash page track missed commitments, one of the collection signals.</p>
+    </ActionDialog>
+  );
+}
+
+export function PromiseDialog({ inv }: { inv: { invoice_id: number; label: string; promised: string | null } }) {
+  return (
+    <ActionDialog trigger={inv.promised ? "Change promise" : "Add promise"} triggerClass="btn py-1" title={`Promised pay date, ${inv.label}`} submitLabel="Save date" action={setInvoicePromise}>
+      <input type="hidden" name="invoice_id" value={inv.invoice_id} />
+      <Field label="Date the sponsor committed to pay (leave empty to remove)"><input name="promised" type="date" defaultValue={inv.promised ?? ""} className="input" /></Field>
+    </ActionDialog>
+  );
+}
+
+export function TierDialog({ opp, tiers, current, inferred }: {
+  opp: { opportunity_id: string; opportunity_name: string }; tiers: { tier_id: string; label: string; price_inr: number }[];
+  current: string | null; inferred: boolean;
+}) {
+  return (
+    <ActionDialog trigger="Package" triggerClass="btn py-1" title={`Package for ${opp.opportunity_name}`} submitLabel="Save package" action={setTier}>
+      <input type="hidden" name="opportunity_id" value={opp.opportunity_id} />
+      <p className="text-sm text-muted">The package this deal is being sold against. It feeds the package fill panel. Left on automatic, the deal counts against the most expensive package its value covers.</p>
+      <Field label="Package">
+        <select name="tier_id" className="input" defaultValue={inferred ? "" : current ?? ""}>
+          <option value="">Automatic, from the deal&apos;s value</option>
+          {tiers.map((t) => <option key={t.tier_id} value={t.tier_id}>{t.label}, ₹{t.price_inr.toLocaleString("en-IN")}</option>)}
+        </select>
+      </Field>
     </ActionDialog>
   );
 }

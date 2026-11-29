@@ -27,7 +27,9 @@ Create an API key at aistudio.google.com/apikey. The copilot tries `gemini-3.6-f
 
 ## 4. Smoke test
 
-- Open `/api/health`: every check should pass, including the two parameterised-query checks, and `tz` should be `Asia/Kolkata`.
+- Open `/api/health`: every check should pass, including the two parameterised-query checks, and `tz` should be `Asia/Kolkata`. `plan_setup` should show 20 calibration cash deals, 6 package tiers, 34 packages and 60 team-hours; if not, rerun `db/supabase_setup.sql`.
+
+Never put a real connection string, password or API key in any file in the repository. They belong only in Vercel's environment variables and in `web/.env.local`, which git ignores.
 
 - Overview loads with 60 qualified brands, 24 confirmed partnerships and ₹20L confirmed cash at the latest date.
 - Set the date to 14 Mar 2025: 15 overdue qualified brands and 13 stalled deals appear under Needs attention.

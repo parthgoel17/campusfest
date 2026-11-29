@@ -313,12 +313,21 @@ BEGIN
     ('Prospect research and outreach tools', 'X1', 10000, NULL),
     ('Experimentation and contingency', NULL, 10000, NULL);
   UPDATE team SET hours_per_week = 10 WHERE source = 'historical';
+  -- Plan: a sponsorship team of 6 (the 4 owners in the 2025 data plus 2 planned recruits), 10 h/week each = 60 h/week.
+  -- Sized from the forecast's weekly workload: base fits at 4 h per worked deal; stretch needs peak-week help.
+  INSERT INTO team(owner_id, owner_name, role, hours_per_week, source) VALUES
+    ('P01', 'Planned recruit 1', 'Sponsorship associate (planned)', 10, 'plan'),
+    ('P02', 'Planned recruit 2', 'Sponsorship associate (planned)', 10, 'plan')
+  ON CONFLICT (owner_id) DO UPDATE SET owner_name = EXCLUDED.owner_name, role = EXCLUDED.role,
+    hours_per_week = EXCLUDED.hours_per_week, source = EXCLUDED.source;
   INSERT INTO team_allocations(owner_id, strategy_id, hours_per_week)
   SELECT v.owner_id, v.strategy_id, v.h FROM (VALUES
     ('T01','S3',5),('T01','S1',3),('T01','S2',2),
     ('T02','S4',5),('T02','X1',3),('T02','S1',2),
     ('T03','S1',5),('T03','S5',3),('T03','S2',2),
-    ('T05','S3',5),('T05','S1',3),('T05','S2',2)) v(owner_id, strategy_id, h)
+    ('T05','S3',5),('T05','S1',3),('T05','S2',2),
+    ('P01','S1',4),('P01','S2',3),('P01','S3',3),
+    ('P02','S3',4),('P02','S4',3),('P02','S1',3)) v(owner_id, strategy_id, h)
   WHERE v.owner_id IN (SELECT owner_id FROM team);
 END $$;
 

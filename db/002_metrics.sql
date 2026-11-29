@@ -350,7 +350,7 @@ $$;
 CREATE OR REPLACE FUNCTION resource_summary() RETURNS jsonb LANGUAGE sql STABLE AS $$
 WITH lines AS (SELECT b.*, s.name AS strategy_name FROM budget_lines b LEFT JOIN strategies s USING (strategy_id)),
 alloc AS (SELECT a.*, t.owner_name FROM team_allocations a JOIN team t USING (owner_id)),
-people AS (SELECT t.owner_id, t.owner_name, t.role, t.hours_per_week,
+people AS (SELECT t.owner_id, t.owner_name, t.role, t.hours_per_week, t.source,
                   coalesce((SELECT sum(hours_per_week) FROM team_allocations a WHERE a.owner_id=t.owner_id),0) AS allocated
            FROM team t)
 SELECT jsonb_build_object(

@@ -174,7 +174,9 @@ def test_reset_restores_plans_budgets_and_campaigns(pg):
     assert one(pg, "SELECT count(*) FROM sponsor_campaigns") == 7
     pg.execute("SELECT app_reset_to_source()")
     assert one(pg, "SELECT count(*) FROM sponsor_campaigns") == 6
-    assert one(pg, "SELECT count(*) FROM team") == 4
+    assert one(pg, "SELECT count(*) FROM team") == 6  # 4 historical owners + 2 planned recruits
+    assert one(pg, "SELECT count(*) FROM team WHERE source = 'plan'") == 2
+    assert one(pg, "SELECT sum(hours_per_week) FROM team") == 60
     plan = pg.execute("SELECT status, decision, budget_inr FROM campaign_plan WHERE sponsor_campaign_id='SC01'").fetchone()
     assert plan == ("active", None, 0)
     rs = one(pg, "SELECT resource_summary()")

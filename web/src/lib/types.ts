@@ -68,7 +68,7 @@ export type Resources = {
   lines: { line_id: number; category: string; strategy_id: string | null; strategy_name: string | null; planned_inr: number;
            committed_inr: number; spent_inr: number; note: string | null; source: string }[];
   by_strategy: { strategy_id: string; name: string; planned_inr: number; committed_inr: number; spent_inr: number; hours_per_week: number }[];
-  team: { owner_id: string; owner_name: string; role: string | null; hours_per_week: number; allocated: number; over_allocated: boolean }[];
+  team: { owner_id: string; owner_name: string; role: string | null; hours_per_week: number; source: string; allocated: number; over_allocated: boolean }[];
   allocations: { owner_id: string; owner_name: string; strategy_id: string; hours_per_week: number }[];
 };
 

@@ -91,7 +91,7 @@ export default async function ResourcesPage() {
               const a = allocBy(t.owner_id);
               return (
                 <tr key={t.owner_id}>
-                  <td><div className="font-medium">{t.owner_name}</div>{t.role && <div className="max-w-80 text-xs text-muted">{t.role}</div>}</td>
+                  <td><div className="font-medium">{t.owner_name}{t.source === "plan" && <span className="ml-2 rounded-full bg-amber-soft px-2 py-0.5 text-xs font-semibold text-amber">Planned recruit</span>}{t.source === "historical" && <span className="ml-2 text-xs text-muted">2025 owner</span>}</div>{t.role && <div className="max-w-80 text-xs text-muted">{t.role}</div>}</td>
                   <td className="num">{Number(t.hours_per_week)}</td>
                   <td className={`num ${t.over_allocated ? "font-semibold text-brick" : ""}`}>{Number(t.allocated)}{t.over_allocated && <div className="text-xs">Over capacity</div>}</td>
                   {strategies.map((s) => <td key={s.strategy_id} className="num">{a[s.strategy_id] ?? "—"}</td>)}

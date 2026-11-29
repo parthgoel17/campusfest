@@ -384,6 +384,11 @@ SELECT jsonb_build_object(
       'median_days_to_pay_counting_open', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY coalesce(days_to_pay, age_days)))::numeric, 1),
       'median_open_invoice_age_days', round((percentile_cont(0.5) WITHIN GROUP (ORDER BY age_days) FILTER (WHERE days_to_pay IS NULL))::numeric, 1),
       'oldest_open_invoice_age_days', round(max(age_days) FILTER (WHERE days_to_pay IS NULL)::numeric, 1),
+      -- Slide 3's S2 gate: of invoices issued at least 27 days before the snapshot (a mature cohort), the share paid in full within 27 days.
+      'mature_invoices_27d', count(*) FILTER (WHERE age_days >= 27),
+      'paid_within_27d', count(*) FILTER (WHERE age_days >= 27 AND days_to_pay IS NOT NULL AND days_to_pay <= 27),
+      'share_paid_within_27d', round((count(*) FILTER (WHERE age_days >= 27 AND days_to_pay IS NOT NULL AND days_to_pay <= 27))::numeric
+                                     / nullif(count(*) FILTER (WHERE age_days >= 27), 0), 3),
       'with_promised_pay_date', count(promised_pay_date),
       'share_with_promised_pay_date', round(count(promised_pay_date)::numeric / nullif(count(*),0), 3),
       'missed_promises', count(*) FILTER (WHERE promised_pay_date IS NOT NULL AND cf_cutoff(promised_pay_date) <= cf_cutoff(p)

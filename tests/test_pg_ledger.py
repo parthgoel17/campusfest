@@ -265,3 +265,13 @@ def test_plan_settings_persist_and_reset(pg):
     one(pg, "SELECT app_save_plan_settings(%s::jsonb)", json.dumps({"base": {}}))
     one(pg, "SELECT app_reset_to_source()")
     assert one(pg, "SELECT plan_settings_get()") is None
+
+
+def test_paid_within_27_days_uses_a_mature_cohort(pg):
+    """Slide 3's S2 gate: only invoices at least 27 days old count, so young unpaid invoices can't drag the share down."""
+    opp = confirmed_cash_deal(pg)
+    inv = one(pg, "SELECT app_create_invoice(p_opportunity_id => %s, p_amount => 10000, p_issued => '2025-03-01', p_due => '2025-03-10')", opp)["invoice_id"]
+    one(pg, "SELECT app_record_payment(%s, 10000, '2025-03-20')", inv)
+    invoice(pg, opp, 10000, issued="2025-03-25", due="2025-04-01")   # too young to judge on 10 Apr
+    t = one(pg, "SELECT cash_summary('2025-04-10')")["collection_timing"]
+    assert t["mature_invoices_27d"] == 1 and t["paid_within_27d"] == 1 and float(t["share_paid_within_27d"]) == 1.0

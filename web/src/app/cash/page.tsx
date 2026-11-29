@@ -72,8 +72,12 @@ export default async function Cash({ searchParams }: { searchParams: SearchParam
         <h2 id="speed-h" className="mb-2">How fast sponsors pay</h2>
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
           <Stat label="Days, signing to invoice" value={dd(cash.collection_timing.median_confirm_to_invoice_days)} sub="Median; target within 1 business day" />
-          <Stat label="Days to pay, counting unpaid" value={dd(cash.collection_timing.median_days_to_pay_counting_open)}
-            sub="Median; unpaid invoices at their current age" tone={(cash.collection_timing.median_days_to_pay_counting_open ?? 0) > 40 ? "bad" : undefined} />
+          {(() => {
+            const t = cash.collection_timing, sh = t.share_paid_within_27d;
+            return <Stat label="Paid within 27 days" value={t.mature_invoices_27d ? `${Math.round(Number(sh) * 100)}%` : "—"}
+              sub={t.mature_invoices_27d ? `${t.paid_within_27d} of ${t.mature_invoices_27d} invoices at least 27 days old` : "No invoice is 27 days old yet"}
+              tone={t.mature_invoices_27d >= 10 && sh !== null ? (Number(sh) >= 0.5 ? "good" : Number(sh) < 0.3 ? "bad" : undefined) : undefined} />;
+          })()}
           <Stat label="Days to pay, paid invoices" value={dd(cash.collection_timing.median_invoice_to_payment_days_paid_only)}
             sub={`${cash.collection_timing.paid_in_full} paid in full; flatters speed on its own`} />
           <Stat label="Oldest unpaid invoice" value={dd(cash.collection_timing.oldest_open_invoice_age_days)} sub={`${cash.collection_timing.open} open invoices`} />
@@ -81,7 +85,7 @@ export default async function Cash({ searchParams }: { searchParams: SearchParam
             sub={`${cash.collection_timing.missed_promises} missed so far`} tone={cash.collection_timing.missed_promises > 0 ? "bad" : undefined} />
         </div>
         <p className="mt-2 text-sm text-muted">
-          The plan assumes structured follow-up cuts payment delay from about 30 to 27 days (base). Under 27 days: keep the terms. 27–40: tie logo and stall slots to payment. Over 40: rerun the forecast with no speed-up.
+          The base plan assumes follow-up cuts the median payment delay to 27 days, so half of invoices should be paid within 27 days. Judge once 10 invoices are at least 27 days old: 50% or more paid, keep the process; 30–50%, verify commitments and escalate late invoices; under 30%, rerun the forecast with no speed-up.
         </p>
       </section>
       )}

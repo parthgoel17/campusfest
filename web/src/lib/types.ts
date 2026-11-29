@@ -65,6 +65,7 @@ export type CashSummary = {
     median_confirm_to_invoice_days: number | null; median_invoice_to_payment_days_paid_only: number | null;
     median_days_to_pay_counting_open: number | null; median_open_invoice_age_days: number | null; oldest_open_invoice_age_days: number | null;
     with_promised_pay_date: number; share_with_promised_pay_date: number | null; missed_promises: number; note: string;
+    mature_invoices_27d: number; paid_within_27d: number; share_paid_within_27d: number | null;
   };
 };
 

@@ -2,6 +2,7 @@ import "server-only";
 import { readFn, sql } from "@/lib/db";
 import type { PipelineRow, Unworked } from "@/lib/types";
 import { evaluate } from "./calc";
+import { getForecast } from "@/lib/forecast/server";
 
 type Json = Record<string, unknown>;
 export type Proposal =
@@ -29,6 +30,11 @@ export const TOOL_DECLARATIONS = [
   { name: "get_cash_summary", description: "Confirmed cash vs invoiced vs collected (before the festival, after it, total; recorded vs simulated) vs overdue, per deal, plus receipts held on deals that are no longer confirmed. The source data has no invoices or receipts; only app-entered or simulated records appear.", parametersJsonSchema: { type: "object", properties: { as_of: date } } },
   { name: "get_tasks", description: "Tasks in the management tool with owner, due date, status, priority, link and origin.", parametersJsonSchema: { type: "object", properties: { status: { type: "string", enum: ["open", "all", "done"] } } } },
   { name: "get_resources", description: "Acquisition budget (approved, planned, committed, spent, remaining) by line and strategy, and team-hours per week available vs allocated by person and strategy. These are planning inputs entered in the app, not source data.", parametersJsonSchema: { type: "object", properties: {} } },
+  { name: "run_forecast", description: "Run the sponsorship forecast engine (the same one the Plan page uses): cash received before the festival under business as usual, the base plan and the stretch plan in three payment worlds (10/30/60-day median delays); Shapley attribution of cash and of extra deal work per strategy (S1-S6); effort-based ranking (team-hours, rupees per hour, robustness class); weekly team workload against capacity; stress tests (payment follow-up effect 0/10/25%, add-on take-up 0/40/60%, stretch without S3/S4, 2/4/8 hours per worked opportunity); inventory use. Optional overrides: base/stretch levers (fractions, e.g. 0.3 = 30%), uncertainty settings, effort hours.", parametersJsonSchema: { type: "object", properties: {
+      base: { type: "object", description: "Lever overrides for the base plan, e.g. {\"s3_referral_uplift\": 0.4}. Keys: s1_recovery, s1_quality, s2_reminder_effect, s2_advance_pilot, s2_acceptance_loss, s2_gating_effect, s3_referral_uplift, s4_inbound_uplift, s5_premium, s5_premium_acceptance, s5_addon, s5_addon_price, s5_addon_acceptance, s5_addon_cap, s6_extension, s6_volume_uplift" },
+      stretch: { type: "object", description: "Lever overrides for the stretch plan (same keys)" },
+      uncertainty: { type: "object", description: "Overrides: sigma, invoice_lag_days, rejection_bias (random|slow_payers|high_value), withdrawal_rate" },
+      effort: { type: "object", description: "Overrides in hours: hours_per_worked_opportunity (default 4), hours_per_prospect (0.5), hours_per_cash_deal_collection (1)" } } } },
   { name: "lookup", description: "Find a brand, opportunity or campaign by name or ID and return its record and history up to the snapshot date (records dated after it are excluded).", parametersJsonSchema: { type: "object", properties: { query: { type: "string" }, as_of: date }, required: ["query"] } },
   { name: "get_data_coverage", description: "What the data can and cannot answer (no cash receipts, no costs, no loss reasons, no package/tier, no causal proof). Call before answering anything that may depend on missing data.", parametersJsonSchema: { type: "object", properties: {} } },
   { name: "calculate", description: "Exact arithmetic. Use for every calculation (sums, ratios, percentages, projections). Supports + - * / ^ ( ) and numbers.", parametersJsonSchema: { type: "object", properties: { expression: { type: "string" } }, required: ["expression"] } },
@@ -175,6 +181,34 @@ async function executeToolRaw(name: string, args: Json, ctx: { asOf: string; pro
     case "lookup": return lookup(String(args.query ?? ""), d);
     case "get_data_coverage": return readFn("data_coverage");
     case "get_resources": return readFn("resource_summary");
+    case "run_forecast": {
+      const f = await getForecast({ base: args.base as never, stretch: args.stretch as never, uncertainty: args.uncertainty as never, effort: args.effort as never, sims: 200 });
+      const r0 = (v: number) => Math.round(v), r1 = (v: number) => Number(v.toFixed(1));
+      const brief = (sc: (typeof f.worlds)[number]["bau"]) => ({
+        cash_before_festival_p10: r0(sc.cash_before_festival.p10), cash_before_festival_p50: r0(sc.cash_before_festival.p50),
+        cash_before_festival_p90: r0(sc.cash_before_festival.p90), cash_before_festival_mean: r0(sc.cash_before_festival.mean),
+        confirmed_cash_value_mean: r0(sc.confirmed_cash_value.mean), cash_deals_mean: r1(sc.cash_deals.mean), addons_mean: r1(sc.mean_addons),
+        sponsors_turned_away: r1(sc.mean_rejected_demand), budgets_of_sponsors_turned_away_inr: r0(sc.mean_rejected_demand_value),
+        moved_to_cheaper_package: r1(sc.mean_downgraded), worked_opportunities: r1(sc.mean_worked),
+        tiers_sold: Object.fromEntries(sc.tier_utilisation.map((t) => [t.id, `${t.mean_sold.toFixed(1)}/${t.capacity}`])),
+        workload: sc.workload && { total_hours: r0(sc.workload.total_hours.mean), busiest_week_mean_hours: r0(sc.workload.peak_week_mean),
+          busiest_week_p90_hours: r0(sc.workload.peak_week_p90), weeks_over_capacity: r1(sc.workload.weeks_over_capacity_mean), capacity_per_week: sc.workload.capacity_per_week } });
+      const shap = (rows: (typeof f.worlds)[number]["shapley_base"]) => rows.map((r) => ({ factor: r.factor, mean_inr: r0(r.mean), share: Number(r.share_of_uplift.toFixed(3)), extra_worked_opportunities: r1(r.extra_worked) }));
+      const rank = (rows: typeof f.ranking_base) => rows.map((r) => ({ factor: r.factor, name: r.name, class: r.classification, reason: r.reason,
+        team_hours: r0(r.hours), programme_hours: r0(r.programme_hours), deal_work_hours: r0(r.variable_hours),
+        cash_per_hour_moderate: r.central_cash_per_hour === null ? null : r0(r.central_cash_per_hour), saturation_note: r.saturation_note }));
+      return {
+        note: "Model output, not data. Strategy settings and workload hours are assumptions; payment worlds carry no probabilities. Shapley splits the MEAN uplift; headline figures are medians (P50).",
+        calibration_check: f.calibration_check, params: f.params,
+        worlds: f.worlds.map((w) => ({ world: w.world, median_delay_days: w.median_delay_days,
+          bau: brief(w.bau), base: brief(w.base), stretch: brief(w.stretch),
+          mean_uplift_base: r0(w.uplift_base.mean), mean_uplift_stretch: r0(w.uplift_stretch.mean),
+          shapley_base: shap(w.shapley_base), shapley_stretch: shap(w.shapley_stretch) })),
+        ranking_base: rank(f.ranking_base), ranking_stretch: rank(f.ranking_stretch),
+        effort_reconciliation: f.effort_reconciliation, stress_tests: f.sensitivities,
+        ceilings: f.ceilings, deterministic_sensitivity: f.deterministic_sensitivity, assumptions: f.assumptions,
+      };
+    }
     case "calculate": {
       try { return { expression: args.expression, result: evaluate(String(args.expression)) }; }
       catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }

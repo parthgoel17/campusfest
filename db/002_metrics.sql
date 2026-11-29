@@ -401,3 +401,73 @@ SELECT jsonb_build_object(
      'cash vs in-kind type','targets over time','sponsor-to-attendee-campaign activations',
      'tasks, campaign decisions, invoices and payments entered in the app'))
 $$;
+
+-- ---------------------------------------------------------------- forecast calibration
+-- Everything the forecast engine learns from the data, computed live so changed data recalibrates it.
+-- Days are relative to the festival opening (negative = before). Warm channels only: cold outreach
+-- produced no surviving deal and is modelled as a capped experiment, not a revenue source.
+CREATE OR REPLACE FUNCTION forecast_calibration() RETURNS jsonb LANGUAGE sql STABLE AS $$
+WITH fest AS (SELECT event_starts_at AS f FROM event LIMIT 1),
+d_end AS (SELECT default_as_of() AS p),
+warm_first AS (
+  SELECT i.brand_id, min(i.occurred_at) AS t,
+         (array_agg(c.channel ORDER BY i.occurred_at))[1] AS channel
+  FROM interactions i JOIN sponsor_campaigns c USING (sponsor_campaign_id)
+  WHERE c.channel IN ('introduction','web_inbound') AND i.event_type IN ('introduction_received','web_inbound')
+  GROUP BY i.brand_id),
+q AS (SELECT * FROM qual_asof((SELECT p FROM d_end))),
+o AS (SELECT o.* FROM opps_asof((SELECT p FROM d_end)) o JOIN sponsor_campaigns c USING (sponsor_campaign_id)
+      WHERE c.channel IN ('introduction','web_inbound')),
+brand AS (
+  SELECT w.brand_id, w.channel, days_between((SELECT f FROM fest), w.t) AS d,
+         (q.qualification_status = 'qualified') AS qualified,
+         EXISTS (SELECT 1 FROM o WHERE o.brand_id = w.brand_id) AS worked,
+         EXISTS (SELECT 1 FROM o WHERE o.brand_id = w.brand_id AND o.stage='partner_confirmed' AND o.support_type='cash') AS cash_win,
+         EXISTS (SELECT 1 FROM o WHERE o.brand_id = w.brand_id AND o.stage='partner_confirmed' AND o.support_type='in_kind') AS inkind_win
+  FROM warm_first w LEFT JOIN q USING (brand_id)),
+win_cutoff AS (SELECT max(d) AS d FROM brand WHERE cash_win),
+inwin AS (SELECT b.* FROM brand b, win_cutoff wc WHERE b.d <= wc.d),
+won AS (  -- timing of each surviving cash win
+  SELECT b.brand_id, b.d AS touch_d,
+    (SELECT days_between((SELECT f FROM fest), min(h.effective_at)) FROM qualification_history h WHERE h.brand_id=b.brand_id AND h.qualification_status='qualified') AS qual_d,
+    (SELECT days_between((SELECT f FROM fest), min(op.created_at)) FROM o op WHERE op.brand_id=b.brand_id) AS opp_d,
+    (SELECT days_between((SELECT f FROM fest), min(h.effective_at)) FROM opportunity_history h JOIN o op USING (opportunity_id)
+       WHERE op.brand_id=b.brand_id AND op.support_type='cash' AND op.stage='partner_confirmed' AND h.stage='partner_confirmed') AS conf_d
+  FROM brand b WHERE b.cash_win),
+cashv AS (SELECT confirmed_value_inr AS v FROM opps_asof((SELECT p FROM d_end)) WHERE stage='partner_confirmed' AND support_type='cash'),
+ch AS (
+  SELECT channel,
+    jsonb_build_object(
+      'arrival_days', (SELECT jsonb_agg(b.d ORDER BY b.d) FROM brand b WHERE b.channel = x.channel),
+      'brands', (SELECT count(*) FROM brand b WHERE b.channel = x.channel),
+      'brands_in_window', (SELECT count(*) FROM inwin b WHERE b.channel = x.channel),
+      'p_qualified', (SELECT round(avg(qualified::int), 4) FROM inwin b WHERE b.channel = x.channel),
+      'p_worked_given_qualified', (SELECT round(sum((worked AND qualified)::int)::numeric / nullif(sum(qualified::int),0), 4) FROM inwin b WHERE b.channel = x.channel),
+      'p_cash_given_worked', (SELECT round(sum(cash_win::int)::numeric / nullif(sum(worked::int),0), 4) FROM inwin b WHERE b.channel = x.channel),
+      'p_inkind_given_worked', (SELECT round(sum(inkind_win::int)::numeric / nullif(sum(worked::int),0), 4) FROM inwin b WHERE b.channel = x.channel),
+      'unworked_qualified', (SELECT count(*) FROM inwin b WHERE b.channel = x.channel AND qualified AND NOT worked)
+    ) AS j
+  FROM (SELECT DISTINCT channel FROM brand) x)
+SELECT jsonb_build_object(
+  'festival_starts_at', (SELECT f FROM fest),
+  'history_start_day', days_between((SELECT f FROM fest), (SELECT history_start::timestamp AT TIME ZONE 'Asia/Kolkata' FROM event LIMIT 1)),
+  'channels', (SELECT jsonb_object_agg(channel, j) FROM ch),
+  'first_touch_min_day', (SELECT min(d) FROM brand),
+  'first_touch_max_day', (SELECT max(d) FROM brand),
+  'last_winning_touch_day', (SELECT d FROM win_cutoff),
+  'confirmation_deadline_day', (SELECT max(conf_d) FROM won),
+  'durations', jsonb_build_object(
+     'touch_to_qualified', (SELECT jsonb_agg(greatest(qual_d - touch_d, 0) ORDER BY qual_d - touch_d) FROM won WHERE qual_d IS NOT NULL),
+     'qualified_to_opportunity', (SELECT jsonb_agg(greatest(opp_d - qual_d, 0) ORDER BY opp_d - qual_d) FROM won WHERE qual_d IS NOT NULL),
+     'opportunity_to_confirmed', (SELECT jsonb_agg(greatest(conf_d - opp_d, 0) ORDER BY conf_d - opp_d) FROM won)),
+  'cash_values_inr', (SELECT jsonb_agg(v ORDER BY v) FROM cashv),
+  'historical', jsonb_build_object(
+     'cash_deals', (SELECT count(*) FROM cashv), 'cash_value_inr', (SELECT coalesce(sum(v),0) FROM cashv),
+     'warm_cash_deals', (SELECT count(*) FROM brand WHERE cash_win),
+     'confirmation_days', (SELECT jsonb_agg(conf_d ORDER BY conf_d) FROM won),
+     'cash_wins', (SELECT jsonb_agg(jsonb_build_object('opportunity_id', op.opportunity_id, 'confirmed_day', days_between((SELECT f FROM fest),
+                     (SELECT min(h.effective_at) FROM opportunity_history h WHERE h.opportunity_id=op.opportunity_id AND h.stage='partner_confirmed')),
+                     'value_inr', op.confirmed_value_inr) ORDER BY op.opportunity_id)
+                   FROM opps_asof((SELECT p FROM d_end)) op WHERE op.stage='partner_confirmed' AND op.support_type='cash'))
+)
+$$;

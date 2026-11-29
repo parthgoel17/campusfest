@@ -21,7 +21,7 @@ if (process.env.NODE_ENV !== "production") globalForSql.sql = sql;
 
 const READ_FNS = new Set([
   "kpis", "funnel", "campaign_performance", "follow_up_effect", "pipeline", "unworked_qualified",
-  "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage", "resource_summary",
+  "stage_durations", "breakdown", "timeseries", "cash_summary", "task_summary", "data_coverage", "resource_summary", "forecast_calibration",
 ]);
 
 /** Call a whitelisted read function: SELECT fn($1, $2, ...) and return its jsonb result. */

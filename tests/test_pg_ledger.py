@@ -181,3 +181,18 @@ def test_reset_restores_plans_budgets_and_campaigns(pg):
     for k in ("planned_inr", "committed_inr", "spent_inr", "hours_available_per_week", "hours_allocated_per_week"):
         assert rs[k] == base_rs[k], k
     assert c["sponsor_campaign_id"].startswith("SC-APP")
+
+
+def test_forecast_calibration_matches_reference(pg):
+    """The forecast's calibration inputs agree with Reference A."""
+    with pg.cursor() as cur:
+        cur.execute("select forecast_calibration()")
+        c = cur.fetchone()[0]
+    h = c["historical"]
+    assert h["cash_deals"] == 20 and h["cash_value_inr"] == 2_000_000
+    assert sum(w["value_inr"] for w in h["cash_wins"]) == 2_000_000
+    for ch in c["channels"].values():
+        for k in ("p_qualified", "p_worked_given_qualified", "p_cash_given_worked"):
+            assert 0 < ch[k] <= 1
+        assert abs(ch["p_cash_given_worked"] + ch["p_inkind_given_worked"] - 1) < 1e-9
+    assert c["last_winning_touch_day"] == -28
